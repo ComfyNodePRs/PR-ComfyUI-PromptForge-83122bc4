@@ -403,10 +403,17 @@ A Prompt Writer keeps its finished prompts until ComfyUI restarts (the last 16).
 same request, references, settings and seed again, for example after only a LoRA seed or a performance switch changed,
 it returns the kept prompt without loading the writer model. A new seed writes a new one.
 
-ComfyUI reruns every node behind a changed one, so wire the pipe as model, Format, then the reference nodes (Load,
-Reference Manager, Subject Mask, H3 References, Edit Prepare), and only then LoRA and other nodes with seeds. The
-example workflows are wired this way. Where a rerun does happen, Subject Mask, reference focus and Krea Edit Prepare
+ComfyUI reruns every node behind a changed one, so wire the pipe as model, the reference nodes (Load, Reference
+Manager, Subject Mask), Format, H3 References or Edit Prepare, and only then LoRA and other nodes with seeds. Format
+may also sit ahead of the reference nodes, as it must for Image Scale with `use_format`, but **closest to input**
+cannot see them there. Where a rerun does happen, Subject Mask, reference focus and Krea Edit Prepare
 reuse their kept masks and latents without loading SAM3 or the VAE.
+
+#### Aspect closest to the input
+Both Format nodes offer **closest to input** in their aspect list. It picks the listed ratio and orientation nearest to
+the `image` input, or to the first frame or first reference loaded ahead of Format on the pipe, at the set megapixels.
+Connect `mask` to measure the masked area instead, the one Edit Prepare's `crop_to_mask` cuts out. H3 References then
+keeps that size, even with `frame_fit` on match first frame.
 
 #### Pasting references
 Press Ctrl+V with the pointer over a Load node or the Reference Manager (or with that node selected, or with its picture

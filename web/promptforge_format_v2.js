@@ -6,6 +6,7 @@ const MODEL = "PROMPTFORGE_V2_IMAGE_MODEL";
 const MODES = [["presets", "Presets"], ["generic", "Generic"], ["megapixels", "Megapixels"], ["custom", "Custom"]];
 const FAMILY_PREFIX = { krea2: "krea ", anima: "anima ", moss_image: "moss " };
 const FAMILY_DEFAULT = "krea2";
+const CLOSEST = "closest to input";
 const H3_NODE = "PROMPTFORGE_V2_H3_FORMAT";
 const H3_UPSCALE = "PROMPTFORGE_V2_H3_UPSCALE_SETTINGS";
 const H3_LATENT_UPSCALE = "PROMPTFORGE_V2_H3_LATENT_UPSCALE";
@@ -138,6 +139,7 @@ function imageSize(node, mode) {
   const entry = (mode === "generic" ? GENERIC : PRESETS)[value(node, "preset")];
   if ((mode === "presets" || mode === "generic") && entry) return `Generates ${describe(entry.width, entry.height)}`;
   const aspect = value(node, "aspect");
+  if (mode === "megapixels" && aspect === CLOSEST) return `Ratio nearest to the reference at ${value(node, "megapixels")} MP, chosen on run`;
   if (mode !== "custom" && aspect !== "custom") {
     const [a, b] = aspect.split(":").map(Number);
     const ratio = value(node, "orientation") === "portrait" ? b / a : a / b;
@@ -151,7 +153,7 @@ function h3Size(node) {
   if (linked(node, ["width", "height", "seconds", "aspect", "megapixels", "orientation"])) return "Size comes from a connected input";
   let width = value(node, "width"), height = value(node, "height");
   const aspect = value(node, "aspect"), orientation = value(node, "orientation");
-  if (aspect !== "custom") {
+  if (aspect !== "custom" && aspect !== CLOSEST) {
     const [a, b] = aspect.split(":").map(Number);
     const ratio = Math.max(a, b) / Math.min(a, b);
     height = Math.sqrt(value(node, "megapixels") * 1024 * 1024 / ratio);
@@ -162,7 +164,9 @@ function h3Size(node) {
   height = snap(height, 32, 32);
   let frames = Math.max(5, Math.ceil(value(node, "seconds") * 24));
   while (frames % 17 !== 5) frames++;
-  const lines = [`Generates ${describe(width, height)}`, `${frames} frames, ${(frames / 24).toFixed(2)} s`];
+  const timing = `${frames} frames, ${(frames / 24).toFixed(2)} s`;
+  if (aspect === CLOSEST) return `Ratio nearest to the reference at ${value(node, "megapixels")} MP, chosen on run\n${timing}`;
+  const lines = [`Generates ${describe(width, height)}`, timing];
   const upscale = downstream(node, H3_UPSCALE);
   const latent = downstream(node, H3_LATENT_UPSCALE);
   if (upscale && value(upscale, "enabled") && (!latent || value(latent, "enabled"))) {
@@ -227,7 +231,7 @@ function h3FormatUI(node) {
     if (!custom) lastAspect = aspect.value;
     hide(aspect, custom);
     hide(widget(node, "megapixels"), custom);
-    hide(widget(node, "orientation"), custom);
+    hide(widget(node, "orientation"), custom || aspect.value === CLOSEST);
     hide(widget(node, "width"), !custom);
     hide(widget(node, "height"), !custom);
     modes.paint();
@@ -310,7 +314,7 @@ function formatUI(node) {
     hide(preset, active !== "presets" && active !== "generic");
     hide(widget(node, "aspect"), active !== "megapixels");
     hide(widget(node, "megapixels"), active !== "megapixels");
-    hide(widget(node, "orientation"), active !== "megapixels");
+    hide(widget(node, "orientation"), active !== "megapixels" || value(node, "aspect") === CLOSEST);
     hide(widget(node, "width"), active !== "custom");
     hide(widget(node, "height"), active !== "custom");
     // a family change only changes the list: the picked size stays until the user picks another
@@ -333,6 +337,13 @@ function formatUI(node) {
   }
 
   root.append(modes.row, size.line);
+  const aspect = widget(node, "aspect");
+  const picked = aspect?.callback;
+  if (aspect) aspect.callback = function () {
+    const result = picked?.apply(this, arguments);
+    refresh();
+    return result;
+  };
   const callback = preset?.callback;
   if (preset) preset.callback = function (value) {
     apply(value);

@@ -109,7 +109,7 @@
       "megapixels": 0.5,
       "orientation": "landscape",
       "pipe": [
-        "1",
+        "7",
         0
       ]
     },
@@ -124,7 +124,7 @@
       "names": "",
       "extra_video_fps": 24.0,
       "pipe": [
-        "6",
+        "1",
         0
       ],
       "sam3_checkpoint": "auto"
@@ -140,7 +140,7 @@
       "ref_image_size": "match",
       "frame_fit": "match first frame",
       "pipe": [
-        "7",
+        "6",
         0
       ]
     },

@@ -20,7 +20,7 @@ from comfy_extras import nodes_minimax_h3 as core
 from comfy_extras import nodes_hunyuan, nodes_custom_sampler, nodes_audio
 from .. import frame_buffer, minimax_decode, video_save, unified_loader as loader
 from .contracts import schema as nodes_schema, PIPE, new_pipe, ensure_pipe, evolve, require, take
-from .image import ASPECT_NAMES
+from .image import ASPECT_NAMES, ASPECT_TOOLTIP, CLOSEST, closest_aspect, reference_inputs
 from .shared import expand_tokens, free_vram, retry_unloaded
 # the sequence nodes use these same encode/sample/upscale/refine/decode/join services
 from .h3_sequence import H3Parts, H3Continuity, H3Sequence
@@ -89,9 +89,10 @@ class H3Format(io.ComfyNode):
         return schema("FORMAT", "Format", [Pipe.Input("pipe", optional=True), io.Int.Input("width", default=1344, min=32, max=16384, step=32),
             io.Int.Input("height", default=768, min=32, max=16384, step=32),
             io.Float.Input("seconds", default=5.0, min=0.01, max=3600),
-            io.Combo.Input("aspect", options=[*ASPECT_NAMES, "custom"], default="custom", tooltip="Width to height; orientation turns it upright. custom uses width and height."),
+            io.Combo.Input("aspect", options=[*ASPECT_NAMES, CLOSEST, "custom"], default="custom",
+                           tooltip="Width to height; orientation turns it upright. custom uses width and height. " + ASPECT_TOOLTIP),
             io.Float.Input("megapixels", default=1.0, min=0.01, max=64),
-            io.Combo.Input("orientation", options=["landscape", "portrait"], default="landscape")],
+            io.Combo.Input("orientation", options=["landscape", "portrait"], default="landscape"), *reference_inputs()],
             [Pipe.Output("pipe"), io.Latent.Output("latent")])
 
     @classmethod
@@ -100,8 +101,11 @@ class H3Format(io.ComfyNode):
         return True
 
     @classmethod
-    def execute(cls, pipe=None, width=1344, height=768, seconds=5.0, aspect="custom", megapixels=1.0, orientation="landscape"):
+    def execute(cls, pipe=None, width=1344, height=768, seconds=5.0, aspect="custom", megapixels=1.0, orientation="landscape", image=None, mask=None):
         pipe = checked(ensure_pipe(pipe, family="minimax_h3"))
+        closest = aspect == CLOSEST
+        if closest:
+            aspect, orientation = closest_aspect(pipe, image, mask)
         if aspect != "custom":
             aw, ah = (float(value) for value in aspect.split(":"))
             upright = orientation == "portrait" or orientation != "landscape" and aw < ah
@@ -113,7 +117,8 @@ class H3Format(io.ComfyNode):
         orientation = "portrait" if height > width else "landscape" if width > height else "square"
         frames = core.align_frame_count(max(5, math.ceil(seconds * 24)))
         fmt = {"width": max(32, round(width / 32) * 32), "height": max(32, round(height / 32) * 32),
-                   "fps": 24, "seconds": frames / 24, "frames": frames, "requested_seconds": seconds, "aspect": aspect, "megapixels": megapixels, "orientation": orientation}
+                   "fps": 24, "seconds": frames / 24, "frames": frames, "requested_seconds": seconds, "aspect": aspect, "megapixels": megapixels, "orientation": orientation,
+                   **({"closest": True} if closest else {})}
         result = evolve(pipe, section="format", settings=fmt, invalidate=DIRTY)
         model = result["artifacts"].get("model")
         latent = None
@@ -164,7 +169,8 @@ class H3References(io.ComfyNode):
         for candidate in ("first_frame", "last_frame", "images"):
             if frame is None and a.get(candidate) is not None:
                 frame = a[candidate]
-        if frame_fit == "match first frame" and frame is not None and mode in ("i2v", "fl2v", "l2v"):
+        # a format already fitted to the reference keeps its listed ratio
+        if frame_fit == "match first frame" and frame is not None and mode in ("i2v", "fl2v", "l2v") and not pipe["settings"].get("format", {}).get("closest"):
             pipe = _frame_format(pipe, frame)
         refs = dict(pipe["settings"].get("references", {}), mode=mode, ref_image_size=ref_image_size, frame_fit=frame_fit)
         return io.NodeOutput(evolve(pipe, section="references", settings=refs, artifacts=artifacts, invalidate=DIRTY))

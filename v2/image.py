@@ -12,7 +12,7 @@ from comfy_extras.nodes_easycache import EasyCacheNode
 
 from .. import unified_loader as loader
 from .contracts import schema as nodes_schema, PIPE, new_pipe, ensure_pipe, evolve, require, take
-from .krea import encode_grounded, patch_model
+from .krea import _crop_to_mask, encode_grounded, patch_model
 from .shared import expand_tokens, retry_unloaded
 from .upscale import upscale_latent
 
@@ -109,6 +109,30 @@ GENERIC = {
     "generic portrait large 864x1536": (864, 1536, "16:9", "portrait"),
 }
 SIZING = ("megapixels", "presets", "generic", "custom")
+CLOSEST = "closest to input"
+ASPECT_TOOLTIP = ("closest to input: the listed ratio and orientation nearest to the reference picture, taken from the image input or from "
+                  "the Load nodes ahead of this one. With a mask connected, the ratio of the area Edit Prepare's crop_to_mask cuts out.")
+
+
+def reference_inputs():
+    return [io.Image.Input("image", optional=True, tooltip="Reference for 'closest to input'. Unconnected uses the first picture on the pipe."),
+            io.Mask.Input("mask", optional=True, tooltip="With 'closest to input': measure the masked area instead of the whole picture.")]
+
+
+def closest_aspect(pipe, image=None, mask=None):
+    """(aspect, orientation) of the listed ratio nearest to the reference."""
+    a = pipe["artifacts"]
+    if image is None:
+        found = (a.get("first_frame"), a.get("last_frame"), *(a.get("reference_images") or [])[:1], a.get("source_image"))
+        image = next((value for value in found if value is not None), None)
+    if image is None:
+        raise ValueError("'closest to input' needs a reference: put the Load node ahead of Format on the pipe, or connect Format's image input.")
+    if mask is not None:
+        image = _crop_to_mask(image, mask)[0]
+    height, width = image.shape[1:3]
+    ratio = max(width, height) / min(width, height)
+    aspect = min(ASPECTS, key=lambda name: abs(math.log(ASPECTS[name] / ratio)))
+    return aspect, "portrait" if height > width else "landscape"
 
 
 def snap16(value):
@@ -124,18 +148,20 @@ class ImageFormat(io.ComfyNode):
                            tooltip="How the size is chosen: a family or generic resolution list, aspect ratio + megapixels, or exact width and height."),
             io.Combo.Input("preset", options=[*PRESETS, *GENERIC], default="krea square 1024x1024",
                            tooltip="Named size for the presets and generic modes. Family presets follow each model's own training sizes."),
-            io.Combo.Input("aspect", options=[*ASPECTS, "custom"], default="1:1"),
+            io.Combo.Input("aspect", options=[*ASPECTS, CLOSEST, "custom"], default="1:1", tooltip=ASPECT_TOOLTIP),
             io.Float.Input("megapixels", default=1.0, min=0.01, max=64.0, step=0.1),
             io.Combo.Input("orientation", options=["landscape", "portrait"]),
             io.Int.Input("width", default=1024, min=16, max=nodes.MAX_RESOLUTION, step=16),
             io.Int.Input("height", default=1024, min=16, max=nodes.MAX_RESOLUTION, step=16),
-            io.Int.Input("batch_size", default=1, min=1, max=4096)],
+            io.Int.Input("batch_size", default=1, min=1, max=4096), *reference_inputs()],
             [Pipe.Output("pipe"), io.Latent.Output("latent")])
 
     @classmethod
     def execute(cls, pipe=None, sizing="megapixels", preset="krea square 1024x1024", aspect="1:1", megapixels=1.0,
-                orientation="landscape", width=1024, height=1024, batch_size=1, model=None):
+                orientation="landscape", width=1024, height=1024, batch_size=1, model=None, image=None, mask=None):
         pipe = image_pipe(take(ensure_pipe(pipe, model=model), model=model))
+        if sizing == "megapixels" and aspect == CLOSEST:
+            aspect, orientation = closest_aspect(pipe, image, mask)
         entry = (GENERIC if sizing == "generic" else PRESETS).get(preset)
         if sizing == "custom":
             width, height = snap16(width), snap16(height)
