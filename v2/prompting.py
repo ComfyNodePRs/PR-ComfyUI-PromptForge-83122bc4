@@ -1097,8 +1097,8 @@ class ImagePromptWriter(io.ComfyNode):
                     if cls.H3:
                         mode_line += "\n" + _clip_length_line(float(context.get("duration") or 5))
                     text, steps = _write(encoder, service, writer_model, guarded, user_text, images, video, attempt_seed,
-                                         # each turn also needs room to reason; the agent samples as its writer model recommends
-                                         reply_tokens + _agent.THINK_TOKENS, temperature, top_p=_agent.SAMPLING["top_p"], top_k=_agent.SAMPLING["top_k"],
+                                         # context room for the whole conversation; the agent samples as its writer model recommends
+                                         3 * _agent.THINK_TOKENS + 3072, temperature, top_p=_agent.SAMPLING["top_p"], top_k=_agent.SAMPLING["top_k"],
                                          repetition_penalty=_agent.SAMPLING["repetition_penalty"],
                                          converse=lambda turn: _agent.converse(turn, guarded, prompt["text"], mode_line,
                                                                                pipe["family"], preset, sections, revisions, attempt_seed, temperature))

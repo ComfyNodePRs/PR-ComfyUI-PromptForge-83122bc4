@@ -2601,40 +2601,55 @@ class PROMPTFORGE_PromptEnhancer:
     def _json_turn(self, llm, chat_template, pictures, max_tokens, top_p, top_k, repetition_penalty):
         """turn(messages, schema, temperature, seed, think) on a loaded model: the next reply, held to the JSON schema by a grammar.
 
-        With `think` tokens a text model reasons freely first; the grammar starts only after the reasoning block is closed. The
-        vision chat handler cannot be resumed after a reasoning block, so with pictures the reasoning is the reply's first field.
+        With `think` tokens the model reasons freely first. A text model does it in its own reasoning block; the vision chat
+        handler cannot be resumed after one, so with pictures it is a short plain-text pass ahead of the reply.
         """
         from llama_cpp import LlamaGrammar
+        import comfy.utils as comfy_utils
         stops = ["<|im_end|>", "<turn|>", "<end_of_turn>", "<|eot_id|>", "<|end|>"]
+        # a reply is far shorter than this; a looping one must not run on, grammar sampling is slow
+        limit = min(max_tokens, 3072)
+
+        def generate(call, budget, **kwargs):
+            # streamed so the progress bar moves and cancelling the queue stops the writer
+            if pictures:
+                # rolling a picture conversation's cache back to the shared prefix breaks the positions of this hybrid model: read it afresh
+                llm.reset()
+            progress = comfy_utils.ProgressBar(budget)
+            parts, finish, started = [], None, time.time()
+            for count, chunk in enumerate(call(max_tokens=budget, stream=True, **kwargs), 1):
+                choice = chunk["choices"][0]
+                parts.append(choice.get("text") or choice.get("delta", {}).get("content") or "")
+                finish = choice.get("finish_reason") or finish
+                progress.update_absolute(min(count, budget), budget)
+            print(f"[PromptForge] writer pass: {len(parts)} tokens in {time.time() - started:.1f}s.", flush=True)
+            return "".join(parts), finish
 
         def turn(messages, schema, temperature, seed, think=0):
             kwargs = {"temperature": temperature, "top_p": top_p, "top_k": top_k, "repeat_penalty": repetition_penalty, "seed": seed}
             grammar = LlamaGrammar.from_json_schema(json.dumps(schema))
-            started = time.time()
             if chat_template:
                 reasons = bool(think) and "<think>" in chat_template
                 prompt = render_jinja_template([messages], chat_template=chat_template, add_generation_prompt=True, bos_token="", eos_token="",
                                                enable_thinking=reasons)[0][0]
                 if reasons:
-                    thought = llm.create_completion(prompt=prompt, max_tokens=think, stop=["</think>", *stops], **kwargs)["choices"][0]["text"]
+                    thought = generate(llm.create_completion, think, prompt=prompt, stop=["</think>", *stops], **kwargs)[0]
                     prompt += thought.rstrip() + "\n</think>\n\n"
-                choice = llm.create_completion(prompt=prompt, grammar=grammar, max_tokens=max_tokens, stop=stops, **kwargs)["choices"][0]
-                reply = choice["text"]
+                reply, finish = generate(llm.create_completion, limit, prompt=prompt, grammar=grammar, stop=stops, **kwargs)
             else:
                 if pictures:
                     # the pictures travel with the first request of the conversation
                     first = {"role": "user", "content": [{"type": "text", "text": messages[1]["content"]}, *pictures]}
                     messages = [messages[0], first, *messages[2:]]
                 if think:
-                    grammar = LlamaGrammar.from_json_schema(json.dumps({**schema, "properties": {"thinking": {"type": "string"}, **schema["properties"]},
-                                                                        "required": ["thinking", *schema["required"]]}))
-                choice = llm.create_chat_completion(messages=messages, grammar=grammar, max_tokens=max_tokens + think, **kwargs)["choices"][0]
-                reply = choice["message"]["content"]
-            print(f"[PromptForge] writer turn took {time.time() - started:.1f}s.", flush=True)
-            if choice.get("finish_reason") == "length":
-                raise ValueError(f"[PromptForge] a writer turn needed more than {max_tokens} tokens; raise max_tokens.")
-            if think and not chat_template:
-                reply = json.dumps({name: value for name, value in json.loads(reply).items() if name != "thinking"}, ensure_ascii=False)
+                    ask = "\n\nFirst think this turn through in a few short sentences of plain text. No JSON yet."
+                    last = messages[-1]["content"]
+                    last = last + ask if isinstance(last, str) else [*last, {"type": "text", "text": ask}]
+                    thought = generate(llm.create_chat_completion, min(think, 512), messages=[*messages[:-1], {"role": "user", "content": last}], **kwargs)[0]
+                    messages = [*messages, {"role": "assistant", "content": thought}, {"role": "user", "content": "Now answer this turn with only its JSON."}]
+                reply, finish = generate(llm.create_chat_completion, limit, messages=messages, grammar=grammar, **kwargs)
+            if finish == "length":
+                raise ValueError(f"[PromptForge] a writer turn ran past {limit} tokens, which usually means it looped; run it again with another seed.")
             return reply.strip()
 
         return turn
