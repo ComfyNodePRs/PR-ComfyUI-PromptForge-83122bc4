@@ -414,11 +414,25 @@ With `thinking` on, `thinking_tokens` is the most the writer may think, and the 
 top. GGUF and model-folder writers are made to answer when the thinking budget is spent. A single-file text encoder cannot
 be interrupted; if any writer still returns nothing or only a stub, the prompt is written again without thinking.
 
+#### Agentic writing (beta)
+Turn `agentic` on in either Prompt Writer to write in three turns instead of one reply. The writer reasons freely before
+each answer, which llama.cpp then holds to a JSON format. **Understand** reads whatever you typed (loose words, ideas,
+instructions or asks to the writer) into facts to keep, asks to carry out and rules for the mode. **Write** turns that
+into one paragraph, the H3 sections or a tag line. **Edit** judges the draft sentence by sentence (tag by tag for Anima)
+and its cuts, replacements and additions are applied to the draft, so the rest stays word for word (`revisions` rounds).
+It needs a GGUF writer model and uses the sampling the Qwen 3.8 9B Distill maker recommends (temperature 0.6, top_p 0.95,
+top_k 20) in place of the node's sliders. The turns are kept in the writer's attempt record.
+
 #### Aspect closest to the input
 Both Format nodes offer **closest to input** in their aspect list. It picks the listed ratio and orientation nearest to
 the `image` input, or to the first frame or first reference loaded ahead of Format on the pipe, at the set megapixels.
 Connect `mask` to measure the masked area instead, the one Edit Prepare's `crop_to_mask` cuts out. H3 References then
 keeps that size, even with `frame_fit` on match first frame.
+
+#### Random aspect and orientation
+Both Format nodes also offer **randomize** for aspect and orientation. The pick comes from the node's `seed`, shown while
+something is random: set to `randomize` after generate it changes every run (and the nodes behind Format run again), set to
+`fixed` it keeps the pick. A random aspect is one from 21:9 to 1:1.
 
 #### Pasting references
 Press Ctrl+V with the pointer over a Load node or the Reference Manager (or with that node selected, or with its picture

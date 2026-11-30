@@ -20,7 +20,7 @@ from comfy_extras import nodes_minimax_h3 as core
 from comfy_extras import nodes_hunyuan, nodes_custom_sampler, nodes_audio
 from .. import frame_buffer, minimax_decode, video_save, unified_loader as loader
 from .contracts import schema as nodes_schema, PIPE, new_pipe, ensure_pipe, evolve, require, take
-from .image import ASPECT_NAMES, ASPECT_TOOLTIP, CLOSEST, closest_aspect, reference_inputs
+from .image import ASPECT_NAMES, ASPECT_TOOLTIP, CLOSEST, RANDOM, RANDOM_TOOLTIP, closest_aspect, pick_random, reference_inputs, seed_input
 from .shared import expand_tokens, free_vram, retry_unloaded
 # the sequence nodes use these same encode/sample/upscale/refine/decode/join services
 from .h3_sequence import H3Parts, H3Continuity, H3Sequence
@@ -89,10 +89,10 @@ class H3Format(io.ComfyNode):
         return schema("FORMAT", "Format", [Pipe.Input("pipe", optional=True), io.Int.Input("width", default=1344, min=32, max=16384, step=32),
             io.Int.Input("height", default=768, min=32, max=16384, step=32),
             io.Float.Input("seconds", default=5.0, min=0.01, max=3600),
-            io.Combo.Input("aspect", options=[*ASPECT_NAMES, CLOSEST, "custom"], default="custom",
-                           tooltip="Width to height; orientation turns it upright. custom uses width and height. " + ASPECT_TOOLTIP),
+            io.Combo.Input("aspect", options=[*ASPECT_NAMES, CLOSEST, RANDOM, "custom"], default="custom",
+                           tooltip="Width to height; orientation turns it upright. custom uses width and height. " + ASPECT_TOOLTIP + " " + RANDOM_TOOLTIP),
             io.Float.Input("megapixels", default=1.0, min=0.01, max=64),
-            io.Combo.Input("orientation", options=["landscape", "portrait"], default="landscape"), *reference_inputs()],
+            io.Combo.Input("orientation", options=["landscape", "portrait", RANDOM], default="landscape", tooltip=RANDOM_TOOLTIP), *reference_inputs(), seed_input()],
             [Pipe.Output("pipe"), io.Latent.Output("latent")])
 
     @classmethod
@@ -101,8 +101,10 @@ class H3Format(io.ComfyNode):
         return True
 
     @classmethod
-    def execute(cls, pipe=None, width=1344, height=768, seconds=5.0, aspect="custom", megapixels=1.0, orientation="landscape", image=None, mask=None):
+    def execute(cls, pipe=None, width=1344, height=768, seconds=5.0, aspect="custom", megapixels=1.0, orientation="landscape", image=None, mask=None, seed=0):
         pipe = checked(ensure_pipe(pipe, family="minimax_h3"))
+        if aspect != "custom":
+            aspect, orientation = pick_random(aspect, orientation, seed)
         closest = aspect == CLOSEST
         if closest:
             aspect, orientation = closest_aspect(pipe, image, mask)

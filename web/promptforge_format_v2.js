@@ -7,6 +7,7 @@ const MODES = [["presets", "Presets"], ["generic", "Generic"], ["megapixels", "M
 const FAMILY_PREFIX = { krea2: "krea ", anima: "anima ", moss_image: "moss " };
 const FAMILY_DEFAULT = "krea2";
 const CLOSEST = "closest to input";
+const RANDOM = "randomize";
 const H3_NODE = "PROMPTFORGE_V2_H3_FORMAT";
 const H3_UPSCALE = "PROMPTFORGE_V2_H3_UPSCALE_SETTINGS";
 const H3_LATENT_UPSCALE = "PROMPTFORGE_V2_H3_LATENT_UPSCALE";
@@ -134,12 +135,39 @@ function downstream(start, type) {
   return null;
 }
 
+// what a randomize choice leaves open; closest to input sets the orientation itself
+function randomized(node) {
+  const aspect = value(node, "aspect") === RANDOM;
+  const orientation = value(node, "orientation") === RANDOM && value(node, "aspect") !== CLOSEST;
+  return [aspect && "aspect", orientation && "orientation"].filter(Boolean).join(" and ");
+}
+
+// the seed and its after-generate mode show only while something is random; picking randomize starts it changing
+function randomSeed(node, active, refresh) {
+  const seed = widget(node, "seed");
+  if (!seed) return () => {};
+  const control = seed.linkedWidgets?.[0];
+  for (const name of ["aspect", "orientation"]) {
+    const target = widget(node, name);
+    if (!target) continue;
+    const callback = target.callback;
+    target.callback = function () {
+      const result = callback?.apply(this, arguments);
+      if (control) control.value = active() ? RANDOM : "fixed";
+      refresh();
+      return result;
+    };
+  }
+  return () => { hide(seed, !active()); hide(control, !active()); };
+}
+
 function imageSize(node, mode) {
   if (linked(node, ["sizing", "preset", "aspect", "megapixels", "orientation", "width", "height"])) return "Size comes from a connected input";
   const entry = (mode === "generic" ? GENERIC : PRESETS)[value(node, "preset")];
   if ((mode === "presets" || mode === "generic") && entry) return `Generates ${describe(entry.width, entry.height)}`;
   const aspect = value(node, "aspect");
   if (mode === "megapixels" && aspect === CLOSEST) return `Ratio nearest to the reference at ${value(node, "megapixels")} MP, chosen on run`;
+  if (mode === "megapixels" && randomized(node)) return `Random ${randomized(node)} at ${value(node, "megapixels")} MP, picked from the seed on run`;
   if (mode !== "custom" && aspect !== "custom") {
     const [a, b] = aspect.split(":").map(Number);
     const ratio = value(node, "orientation") === "portrait" ? b / a : a / b;
@@ -166,6 +194,7 @@ function h3Size(node) {
   while (frames % 17 !== 5) frames++;
   const timing = `${frames} frames, ${(frames / 24).toFixed(2)} s`;
   if (aspect === CLOSEST) return `Ratio nearest to the reference at ${value(node, "megapixels")} MP, chosen on run\n${timing}`;
+  if (aspect !== "custom" && randomized(node)) return `Random ${randomized(node)} at ${value(node, "megapixels")} MP, picked from the seed on run\n${timing}`;
   const lines = [`Generates ${describe(width, height)}`, timing];
   const upscale = downstream(node, H3_UPSCALE);
   const latent = downstream(node, H3_LATENT_UPSCALE);
@@ -201,7 +230,8 @@ function sizeLine(node, text) {
 export function upgradeH3Format(node) {
   const [aspect, orientation, width, height] = ["aspect", "orientation", "width", "height"].map((name) => widget(node, name));
   if (!aspect || !orientation) return;
-  const known = ["landscape", "portrait"].includes(orientation.value);
+  if (aspect.value === RANDOM || orientation.value === RANDOM && aspect.value !== "custom") return;
+  const known = ["landscape", "portrait", RANDOM].includes(orientation.value);
   if (aspect.value === "custom") {
     if (!width || !height) return;
     if (known && (orientation.value === "portrait" ? width.value > height.value : width.value < height.value)) [width.value, height.value] = [height.value, width.value];
@@ -226,6 +256,7 @@ function h3FormatUI(node) {
     });
   });
   const size = sizeLine(node, () => h3Size(node));
+  let showSeed = () => {};
   function refresh() {
     const custom = mode() === "custom";
     if (!custom) lastAspect = aspect.value;
@@ -234,16 +265,12 @@ function h3FormatUI(node) {
     hide(widget(node, "orientation"), custom || aspect.value === CLOSEST);
     hide(widget(node, "width"), !custom);
     hide(widget(node, "height"), !custom);
+    showSeed();
     modes.paint();
     size.update();
     node.setDirtyCanvas?.(true, true);
   }
-  const callback = aspect.callback;
-  aspect.callback = function () {
-    const result = callback?.apply(this, arguments);
-    refresh();
-    return result;
-  };
+  showSeed = randomSeed(node, () => mode() !== "custom" && Boolean(randomized(node)), refresh);
   root.append(modes.row, size.line);
   refresh();
   return refresh;
@@ -306,6 +333,7 @@ function formatUI(node) {
     });
   });
 
+  let showSeed = () => {};
   function refresh() {
     // heal a missing or stale sizing value so the row and the backend never disagree
     if (sizing && !MODES.some(([value]) => value === sizing.value)) sizing.value = "megapixels";
@@ -317,6 +345,7 @@ function formatUI(node) {
     hide(widget(node, "orientation"), active !== "megapixels" || value(node, "aspect") === CLOSEST);
     hide(widget(node, "width"), active !== "custom");
     hide(widget(node, "height"), active !== "custom");
+    showSeed();
     // a family change only changes the list: the picked size stays until the user picks another
     if (preset?.options) preset.options.values = options();
     modes.paint();
@@ -337,13 +366,7 @@ function formatUI(node) {
   }
 
   root.append(modes.row, size.line);
-  const aspect = widget(node, "aspect");
-  const picked = aspect?.callback;
-  if (aspect) aspect.callback = function () {
-    const result = picked?.apply(this, arguments);
-    refresh();
-    return result;
-  };
+  showSeed = randomSeed(node, () => mode() === "megapixels" && Boolean(randomized(node)), refresh);
   const callback = preset?.callback;
   if (preset) preset.callback = function (value) {
     apply(value);

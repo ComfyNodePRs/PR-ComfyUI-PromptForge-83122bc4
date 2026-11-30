@@ -102,7 +102,7 @@ export function seedRows(nodes) {
   const rows = [];
   for (const source of [...nodes].reverse()) {
     for (const entry of source.widgets || []) {
-      if (!/(^|_)seed$/.test(entry.name) || source.inputs?.some((input) => (input.name === entry.name || input.widget?.name === entry.name) && input.link != null)) continue;
+      if (!/(^|_)seed$/.test(entry.name) || entry.hidden || source.inputs?.some((input) => (input.name === entry.name || input.widget?.name === entry.name) && input.link != null)) continue;
       const mode = entry.linkedWidgets?.find((other) => other.options?.values?.includes?.("randomize"));
       rows.push({ node: source, widget: entry, mode, label: `${String(source.title || source.type).split(" · ").pop()}${entry.name === "seed" ? "" : ` · ${entry.name}`}` });
     }

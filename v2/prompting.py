@@ -40,6 +40,7 @@ def _library(name):
 _store = _library("v2.action_store")
 _advanced = _library("v2.idea_advanced")
 _library("v2.prompt_presets")  # registers the preset routes
+_agent = _library("v2.agent")
 _QUOTED = re.compile(r'"[^"\n]*"|“[^”\n]*”|(?<!\w)\'[^\'\n]*\'(?!\w)')
 _QUOTE_CONTEXT = re.compile(
     r'(?:says?|speaks?|whispers?|shouts?|replies|asks?|reads?|reading|written|'
@@ -477,7 +478,7 @@ def _writer_context(pipe, h3):
 
 
 def _write(encoder, service, config, system, text, images, video, seed, max_tokens, temperature, thinking=False,
-           top_p=.9, top_k=40, repetition_penalty=1.05, presence_penalty=.4, thinking_tokens=0):
+           top_p=.9, top_k=40, repetition_penalty=1.05, presence_penalty=.4, thinking_tokens=0, converse=None):
     source = config.get("source", "safetensors")
     model_name = config.get("gguf_model", "auto") if source == "GGUF" else config.get("safetensors_model", "auto")
     # a resident video model starves the writer: the 9 GB encoder then streams from RAM at single-digit tok/s;
@@ -499,7 +500,9 @@ def _write(encoder, service, config, system, text, images, video, seed, max_toke
         image=images[0] if images else None, image2=images[1] if len(images) > 1 else None,
         image3=images[2] if len(images) > 2 else None, video=video, frame_count=16, seed=seed,
         clip=config.get("clip"), local_model_path=config.get("local_model_path", ""),
-        mmproj_path=config.get("mmproj_path", ""), disable_thinking=not thinking, auto_retry=False, thinking_budget=thinking_tokens)
+        mmproj_path=config.get("mmproj_path", ""), disable_thinking=not thinking, auto_retry=False, thinking_budget=thinking_tokens, converse=converse)
+    if converse is not None:
+        return result
     answer, thinking = service._split_thinking(result)
     return service._clean_prompt_output(answer), thinking
 
@@ -681,6 +684,17 @@ def _h3_issues(text, mode, context):
 
 
 UNCAPPED_TOKENS = 8192
+
+
+def _mode_line(preset, family, context, h3):
+    """One line telling the agent what it is writing."""
+    parts = [f"the '{preset}' template for the {family} model", "a video clip with sound" if h3 else "one still image"]
+    if h3:
+        parts.append(f"{context['writer_mode']} mode, {float(context.get('duration') or 5):.2f} seconds")
+    if context.get("orientation"):
+        parts.append(f"{context['orientation']} frame")
+    parts.append(f"{context['picture_count']} reference pictures attached" if context["picture_count"] else "no reference pictures")
+    return ", ".join(parts) + "."
 
 
 def _starved(answer, request):
@@ -969,7 +983,10 @@ class ImagePromptWriter(io.ComfyNode):
                     io.Int.Input("length_words", default=0, min=0, max=4000, step=20, optional=True, display_mode=io.NumberDisplay.slider,
                                  tooltip="Longest prompt in words (tags for Anima). 0 = uncapped: no word ranges are given to the writer and it may use max_tokens or more."),
                     io.Int.Input("thinking_tokens", default=2048, min=256, max=16384, step=256, optional=True,
-                                 tooltip="With thinking on: the most the writer may think, on top of the room for its answer. A GGUF or model-folder writer is made to answer when it is spent.")],
+                                 tooltip="With thinking on: the most the writer may think, on top of the room for its answer. A GGUF or model-folder writer is made to answer when it is spent."),
+                    io.Boolean.Input("agentic", default=False, optional=True,
+                                     tooltip="Beta. Writes in three turns, each reasoned and answered in a fixed format: understand the request, write, edit sentence by sentence. Needs a GGUF writer model. Sampling and thinking are set for it; the sliders for those are not used."),
+                    io.Int.Input("revisions", default=1, min=0, max=3, optional=True, tooltip="With agentic on: how many editing rounds follow the first draft. 0 keeps the draft.")],
             outputs=[Pipe.Output("pipe"), io.String.Output("text")])
 
     @classmethod
@@ -978,7 +995,7 @@ class ImagePromptWriter(io.ComfyNode):
 
     @classmethod
     def execute(cls, pipe=None, writer_model=None, writer_preset="auto", seed=1, max_tokens=4096, temperature=.55, top_p=.9, top_k=40, repetition_penalty=1.05, presence_penalty=.4, retries="1", checks="strict", thinking="off",
-                style_prefix="", text=None, length_words=0, thinking_tokens=2048):
+                style_prefix="", text=None, length_words=0, thinking_tokens=2048, agentic=False, revisions=1):
         pipe = ensure_pipe(pipe, family="minimax_h3" if cls.H3 else "image")
         if text and not _prompt(pipe).get("text"):
             pipe = _store_prompt(pipe, "raw", text, "")
@@ -995,6 +1012,8 @@ class ImagePromptWriter(io.ComfyNode):
             raise ValueError("Connect Writer Model to write an idea or action, or select raw.")
         if cls.H3 and pipe["family"] != "minimax_h3":
             raise ValueError("H3 Prompt Writer requires a minimax_h3 pipe.")
+        if agentic and writer_model.get("source") != "GGUF":
+            raise ValueError("Agentic writing (beta) needs a GGUF writer model: only llama.cpp can hold a reply to its format. Pick one or turn agentic off.")
         attempts = (int(retries) if retries not in (None, "", "off") else 0) + 1
         images, video, mode, context = _writer_context(pipe, cls.H3)
         service = _services()
@@ -1012,7 +1031,8 @@ class ImagePromptWriter(io.ComfyNode):
         # H3 writes the picture and the sound in separate calls: one long output tends to
         # run past every section and lose the audio, so each call gets its own stop.
         sections = _services()._MINIMAX_SECTIONS[mode] if cls.H3 else None
-        sound_sections = [name for name in sections or () if name in ("overall_soundscape", "non_diegetic_music")]
+        # the agentic writer has a field for every section, so it needs no second call for the sound
+        sound_sections = [name for name in sections or () if name in ("overall_soundscape", "non_diegetic_music") and not agentic]
         picture_sections = [name for name in sections or () if name not in sound_sections]
         negative = (prompt.get("negative") or "").strip()
         explicit, male = _is_explicit(prompt), _male_present(prompt)
@@ -1039,7 +1059,7 @@ class ImagePromptWriter(io.ComfyNode):
         elif prompt.get("source") == "idea":
             if not cls.H3:
                 what = "tags" if pipe["family"] == "anima" else "prompt"
-                user_text = (f"Write the {what} for this request. Every fact it states belongs in the {what}, in plain words, and no subject, prop or action it does not state is added. "
+                user_text = (f"Write the {what} for this request. Every fact it states belongs in the {what}, in plain words. Build on it with fitting detail, never changing or contradicting it, and add no new main subject or action. "
                              "Where it says to keep something unchanged, keep it.\n\nRequest:\n" + user_text)
             if not explicit:
                 user_text += "\n\nName what each person wears, with colour and material." if pipe["family"] != "anima" else "\n\nTag every garment each person wears."
@@ -1052,7 +1072,7 @@ class ImagePromptWriter(io.ComfyNode):
             user_text += "\n\n" + (_ALL_TAGS if pipe["family"] == "anima" else _ALL_FACTS)
         request_key = _request_key(system_base, sound_base, user_text, prompt, writer_model, preset, mode, pipe["family"], context.get("duration"), context.get("references"),
                                    context.get("descriptions"), int(seed), attempts, temperature, top_p, top_k, repetition_penalty, presence_penalty, reply_tokens, thinking,
-                                   checks, thinking_tokens, video, *images)
+                                   checks, thinking_tokens, agentic, revisions, video, *images)
         if request_key in _WRITTEN:
             _WRITTEN.move_to_end(request_key)
             saved = _WRITTEN[request_key]
@@ -1066,10 +1086,28 @@ class ImagePromptWriter(io.ComfyNode):
             for index in range(attempts):
                 attempt_seed = (int(seed) + index) % (2**32 - 1) or 1
                 system = system_base + ("\n\n" + feedback if feedback else "")
-                text, thought = _write(encoder, service, writer_model, system, user_text, images, video,
-                                       attempt_seed, reply_tokens, temperature, thinking == "on",
-                                       top_p, top_k, repetition_penalty, presence_penalty, thinking_tokens)
-                if thinking == "on" and _starved(text, prompt.get("text", "")):
+                steps = []
+                if agentic:
+                    # the usual output rules forbid JSON; the conversation asks for it
+                    guarded = system.replace(service.OUTPUT_GUARD, "")
+                    # the agent gets the request exactly as typed; what the node knows about this call goes with the mode
+                    mode_line = _mode_line(preset, pipe["family"], context, cls.H3)
+                    if prompt.get("origin") == "advanced":
+                        mode_line += "\n" + _advanced.INSTRUCTION + (_advanced.VIDEO_INSTRUCTION if cls.H3 else "")
+                    if cls.H3:
+                        mode_line += "\n" + _clip_length_line(float(context.get("duration") or 5))
+                    text, steps = _write(encoder, service, writer_model, guarded, user_text, images, video, attempt_seed,
+                                         # each turn also needs room to reason; the agent samples as its writer model recommends
+                                         reply_tokens + _agent.THINK_TOKENS, temperature, top_p=_agent.SAMPLING["top_p"], top_k=_agent.SAMPLING["top_k"],
+                                         repetition_penalty=_agent.SAMPLING["repetition_penalty"],
+                                         converse=lambda turn: _agent.converse(turn, guarded, prompt["text"], mode_line,
+                                                                               pipe["family"], preset, sections, revisions, attempt_seed, temperature))
+                    thought = ""
+                else:
+                    text, thought = _write(encoder, service, writer_model, system, user_text, images, video,
+                                           attempt_seed, reply_tokens, temperature, thinking == "on",
+                                           top_p, top_k, repetition_penalty, presence_penalty, thinking_tokens)
+                if not agentic and thinking == "on" and _starved(text, prompt.get("text", "")):
                     print(f"[PromptForge] thinking left a reply of only {len(text.split())} words; writing it again without thinking.", flush=True)
                     direct, _ = _write(encoder, service, writer_model, system, user_text, images, video, attempt_seed, reply_tokens, temperature, False,
                                        top_p, top_k, repetition_penalty, presence_penalty)
@@ -1086,13 +1124,14 @@ class ImagePromptWriter(io.ComfyNode):
                     text = _H3_EMPTY_REF.sub("", _H3_AGE_ECHO.sub("", _h3_headings(text, mode)))
                     if prompt.get("source") == "action":
                         text = _grounded_h3(text, user_text)
-                    sound_user = ("Name the sound for this clip.\n\nClip:\n" + text + "\n\nBrief for reference:\n" + user_text)
-                    audio_text, _ = _write(encoder, service, writer_model, sound_base, sound_user,
-                                           images, video, (attempt_seed + 7919) % (2**32 - 1), 1024 if length_words else 4096, temperature)
-                    audio_text = _h3_headings(_strip_context_echo(audio_text), mode)
-                    if "overall_soundscape" in audio_text:
-                        # the dedicated sound call wins over the audio sections the picture call wrote on the side
-                        text = re.split(r"(?m)^(?:overall_soundscape|non_diegetic_music):", text)[0].rstrip() + "\n\n" + audio_text.strip()
+                    if sound_sections:
+                        sound_user = ("Name the sound for this clip.\n\nClip:\n" + text + "\n\nBrief for reference:\n" + user_text)
+                        audio_text, _ = _write(encoder, service, writer_model, sound_base, sound_user,
+                                               images, video, (attempt_seed + 7919) % (2**32 - 1), 1024 if length_words else 4096, temperature)
+                        audio_text = _h3_headings(_strip_context_echo(audio_text), mode)
+                        if "overall_soundscape" in audio_text:
+                            # the dedicated sound call wins over the audio sections the picture call wrote on the side
+                            text = re.split(r"(?m)^(?:overall_soundscape|non_diegetic_music):", text)[0].rstrip() + "\n\n" + audio_text.strip()
                     text = _h3_repair_audio(_h3_repair_sections(text, pipe, mode), pipe, mode)
                 request = json.dumps({"system": system, "user": user_text, "context": context}, ensure_ascii=False)
                 issues = [] if checks == "off" else validation_issues(text, pipe["family"])
@@ -1103,7 +1142,7 @@ class ImagePromptWriter(io.ComfyNode):
                     if prompt.get("source") == "action" and _LEAVES_THE_BODY.search(text) and _library("h3_actions").penetration_modes(str(prompt.get("action", "")).split(": ", 1)[-1]):
                         issues.append("the shaft leaves the body during the stroke: keep it inside through the whole stroke")
                     issues.extend(f'spoken line missing, write it word for word: "{line}"' for line in _missing_speech(prompt.get("speech") or (), text))
-                records.append({"seed": attempt_seed, "text": text, "validation": issues, "request": request, "thinking": thought})
+                records.append({"seed": attempt_seed, "text": text, "validation": issues, "request": request, "thinking": thought, **({"steps": steps} if agentic else {})})
                 if prompt.get("source") == "idea" and checks != "off":
                     # measured, never enforced: the report lists what the prompt left out so a weak template shows up instead of costing retries
                     dropped = _dropped_facts(prompt.get("facts") or prompt.get("text", ""), text)

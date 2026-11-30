@@ -2306,7 +2306,7 @@ class PROMPTFORGE_PromptEnhancer:
     # ------------------------------------------------------------------ #
     # Generation dispatch
     # ------------------------------------------------------------------ #
-    def _generate(self, full_prompt, system_prompt, user_prompt, mode, engine, model_name, quantization, context_size, gpu_layers, batch_size, ubatch_size, kv_cache_type, offload_kqv, swa_full, flash_attn, max_tokens, temperature, top_p, top_k, num_beams, repetition_penalty, presence_penalty, image, image2, image3, video, frame_count, seed, clip, local_model_path, mmproj_path, disable_thinking, auto_retry, min_chars=20, thinking_budget=0):
+    def _generate(self, full_prompt, system_prompt, user_prompt, mode, engine, model_name, quantization, context_size, gpu_layers, batch_size, ubatch_size, kv_cache_type, offload_kqv, swa_full, flash_attn, max_tokens, temperature, top_p, top_k, num_beams, repetition_penalty, presence_penalty, image, image2, image3, video, frame_count, seed, clip, local_model_path, mmproj_path, disable_thinking, auto_retry, min_chars=20, thinking_budget=0, converse=None):
         # max_tokens is the room for the answer; reasoning gets its own on top, so it cannot eat the answer's
         thinking_budget = 0 if disable_thinking else int(thinking_budget)
         max_tokens = int(max_tokens) + thinking_budget
@@ -2322,7 +2322,7 @@ class PROMPTFORGE_PromptEnhancer:
                     num_beams=num_beams, repetition_penalty=repetition_penalty, presence_penalty=presence_penalty, seed=seed,
                     image=image, image2=image2, image3=image3, video=video, frame_count=frame_count,
                     local_model_path=local_model_path, mmproj_path=mmproj_path,
-                    disable_thinking=disable_thinking, auto_retry=auto_retry, min_chars=min_chars, thinking_budget=thinking_budget,
+                    disable_thinking=disable_thinking, auto_retry=auto_retry, min_chars=min_chars, thinking_budget=thinking_budget, converse=converse,
                 )
             return self._generate_text_encoder(
                 full_prompt=full_prompt, system_prompt=system_prompt, user_prompt=user_prompt,
@@ -2341,7 +2341,7 @@ class PROMPTFORGE_PromptEnhancer:
     # ------------------------------------------------------------------ #
     # GGUF / llama.cpp engine
     # ------------------------------------------------------------------ #
-    def _generate_gguf(self, full_prompt, system_prompt, user_prompt, mode, model_name, quantization, context_size, gpu_layers, batch_size, ubatch_size, kv_cache_type, offload_kqv, swa_full, flash_attn, max_tokens, temperature, top_p, top_k, num_beams, repetition_penalty, presence_penalty, seed, image, image2, image3, video, frame_count, local_model_path, mmproj_path, disable_thinking, auto_retry, min_chars=20, thinking_budget=0):
+    def _generate_gguf(self, full_prompt, system_prompt, user_prompt, mode, model_name, quantization, context_size, gpu_layers, batch_size, ubatch_size, kv_cache_type, offload_kqv, swa_full, flash_attn, max_tokens, temperature, top_p, top_k, num_beams, repetition_penalty, presence_penalty, seed, image, image2, image3, video, frame_count, local_model_path, mmproj_path, disable_thinking, auto_retry, min_chars=20, thinking_budget=0, converse=None):
         entry = None
         gguf_path = None
         eff_local = (local_model_path or "").strip() or _local_model_option(model_name)
@@ -2508,6 +2508,12 @@ class PROMPTFORGE_PromptEnhancer:
         if (system_prompt or "").strip() and not (images and gemma4):
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": content})
+        if converse is not None:
+            pictures = content[1:] if images else []
+            try:
+                return converse(self._json_turn(llm, chat_template, pictures, max_tokens, top_p, top_k, repetition_penalty))
+            finally:
+                self._release(llm=llm)
         completion_kwargs = {
             "max_tokens": max_tokens,
             "temperature": temperature,
@@ -2591,6 +2597,47 @@ class PROMPTFORGE_PromptEnhancer:
         finally:
             self._release(llm=llm)
         return enhanced
+
+    def _json_turn(self, llm, chat_template, pictures, max_tokens, top_p, top_k, repetition_penalty):
+        """turn(messages, schema, temperature, seed, think) on a loaded model: the next reply, held to the JSON schema by a grammar.
+
+        With `think` tokens a text model reasons freely first; the grammar starts only after the reasoning block is closed. The
+        vision chat handler cannot be resumed after a reasoning block, so with pictures the reasoning is the reply's first field.
+        """
+        from llama_cpp import LlamaGrammar
+        stops = ["<|im_end|>", "<turn|>", "<end_of_turn>", "<|eot_id|>", "<|end|>"]
+
+        def turn(messages, schema, temperature, seed, think=0):
+            kwargs = {"temperature": temperature, "top_p": top_p, "top_k": top_k, "repeat_penalty": repetition_penalty, "seed": seed}
+            grammar = LlamaGrammar.from_json_schema(json.dumps(schema))
+            started = time.time()
+            if chat_template:
+                reasons = bool(think) and "<think>" in chat_template
+                prompt = render_jinja_template([messages], chat_template=chat_template, add_generation_prompt=True, bos_token="", eos_token="",
+                                               enable_thinking=reasons)[0][0]
+                if reasons:
+                    thought = llm.create_completion(prompt=prompt, max_tokens=think, stop=["</think>", *stops], **kwargs)["choices"][0]["text"]
+                    prompt += thought.rstrip() + "\n</think>\n\n"
+                choice = llm.create_completion(prompt=prompt, grammar=grammar, max_tokens=max_tokens, stop=stops, **kwargs)["choices"][0]
+                reply = choice["text"]
+            else:
+                if pictures:
+                    # the pictures travel with the first request of the conversation
+                    first = {"role": "user", "content": [{"type": "text", "text": messages[1]["content"]}, *pictures]}
+                    messages = [messages[0], first, *messages[2:]]
+                if think:
+                    grammar = LlamaGrammar.from_json_schema(json.dumps({**schema, "properties": {"thinking": {"type": "string"}, **schema["properties"]},
+                                                                        "required": ["thinking", *schema["required"]]}))
+                choice = llm.create_chat_completion(messages=messages, grammar=grammar, max_tokens=max_tokens + think, **kwargs)["choices"][0]
+                reply = choice["message"]["content"]
+            print(f"[PromptForge] writer turn took {time.time() - started:.1f}s.", flush=True)
+            if choice.get("finish_reason") == "length":
+                raise ValueError(f"[PromptForge] a writer turn needed more than {max_tokens} tokens; raise max_tokens.")
+            if think and not chat_template:
+                reply = json.dumps({name: value for name, value in json.loads(reply).items() if name != "thinking"}, ensure_ascii=False)
+            return reply.strip()
+
+        return turn
 
     # ------------------------------------------------------------------ #
     # Text encoder engines (native ComfyUI CLIP route / bitsandbytes route)
