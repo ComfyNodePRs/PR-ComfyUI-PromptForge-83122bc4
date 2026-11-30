@@ -1,0 +1,45 @@
+name: Publish to Comfy registry
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check the release
+    runs-on: ubuntu-latest
+    if: ${{ github.repository_owner == 'GenorTG' && !github.event.release.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Release tag matches the project version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: python -c "import os, tomllib; v = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']; assert os.environ['TAG'] == 'v' + v, f'tag {os.environ[\"TAG\"]} does not match version {v}'"
+      - name: Python and JSON parse
+        run: |
+          python -m compileall -q .
+          git ls-files -z '*.json' | xargs -0 -I{} python -c "import json, sys; json.load(open(sys.argv[1], encoding='utf-8'))" {}
+      - name: JavaScript parses
+        run: for file in web/*.js; do node --input-type=module --check < "$file" || { echo "$file"; exit 1; }; done
+      - name: Registry security rules
+        run: |
+          pip install --quiet ruff
+          ruff check . --select S102,S307,E702
+
+  publish:
+    name: Publish to the registry
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Comfy-Org/publish-node-action@v1
+        with:
+          personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
