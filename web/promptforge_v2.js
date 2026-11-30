@@ -284,7 +284,7 @@ function imagePickerUI(node) {
     if (!response.ok) throw new Error(`Upload failed (${response.status})`);
     const saved = await response.json();
     change(node, () => { filename.value = `${saved.subfolder ? saved.subfolder + "/" : ""}${saved.name}`; filename.callback?.(filename.value); });
-    status.textContent = "Image uploaded to ComfyUI input."; refresh();
+    status.textContent = ""; refresh();
   }
   function openPicker() {
     const backdrop = element("div");

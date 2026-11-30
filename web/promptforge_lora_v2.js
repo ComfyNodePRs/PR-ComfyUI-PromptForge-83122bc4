@@ -11,11 +11,14 @@ const FAMILIES = { krea2: "Krea 2", moss_image: "MOSS Image", anima: "Anima", mi
 const CSS = `
 .pflora-panel{display:flex;flex-direction:column;gap:5px;color:var(--input-text,#e7eef5);font:12px system-ui,sans-serif}
 .pflora-bar{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+.pflora-stack{height:100%;min-height:0}
+.pflora-stack>*{flex:0 0 auto}
 .pflora-chip{align-self:flex-start;padding:4px 9px;border-radius:5px;background:#22303c;border:1px solid #35506a;color:#cfe6fa;font-weight:600}
 .pflora-btn{cursor:pointer;padding:3px 8px;border-radius:4px;border:1px solid #46545f;background:#28323a;color:#e7eef5}
 .pflora-btn:hover{background:#33414c}
 .pflora-btn:disabled{opacity:.45;cursor:default}
 .pflora-list{flex:1 1 auto;min-height:40px;max-height:360px;overflow-y:auto;overflow-x:hidden;border:1px solid #33414c;border-radius:5px;background:#13191e}
+.pflora-stack>.pflora-list{flex:1 1 0;max-height:none}
 .pflora-searchbox{flex:0 0 auto;width:100%;box-sizing:border-box;background:#0b1014;color:#e7eef5;border:1px solid #46545f;border-radius:4px;padding:3px 6px}
 .pflora-scope[aria-pressed="true"]{border-color:#4a86b8;background:#2e5f86;color:#fff}
 .pflora-row{display:flex;flex-wrap:wrap;gap:5px;align-items:center;padding:4px 5px;border-bottom:1px solid #26323b;background:#1b232a}
@@ -489,9 +492,9 @@ function buildUI(node) {
   if (state.inputEl) state.inputEl.style.display = "none";
 
   const frame = el("div", {}, {});
-  frame.style.cssText = "position:relative;width:100%;height:calc(100% - 12px);min-width:0;overflow:auto;contain:layout paint";
+  frame.style.cssText = "position:relative;width:100%;height:calc(100% - 12px);min-width:0;overflow:hidden;contain:layout paint";
   const panel = el("div", {}, { padding: "4px", boxSizing: "border-box" });
-  panel.className = "pflora-panel";
+  panel.className = "pflora-panel pflora-stack";
   frame.append(panel);
   frame.addEventListener("pointerdown", (event) => event.stopPropagation());
   frame.addEventListener("wheel", (event) => event.stopPropagation());
@@ -569,7 +572,8 @@ function buildUI(node) {
   const fit = (grow = false) => {
     const now = node.size?.[1] || 0;
     if (sizedOnce && !grow && now >= MIN_HEIGHT) { panelHeight = Math.max(120, now - 200); return; }
-    const measured = panel.scrollHeight;
+    // the controls plus every row of the list, which is the only part that scrolls
+    const measured = panel.scrollHeight - list.offsetHeight + Math.min(list.scrollHeight, 360);
     const natural = Number.isFinite(measured) && measured > 0 ? measured + 8 : 300;
     panelHeight = Math.max(120, Math.min(natural, MAX_HEIGHT - 160));
     const full = node.computeSize?.()[1] || panelHeight + 240;

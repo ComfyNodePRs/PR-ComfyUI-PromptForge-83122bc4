@@ -409,6 +409,11 @@ may also sit ahead of the reference nodes, as it must for Image Scale with `use_
 cannot see them there. Where a rerun does happen, Subject Mask, reference focus and Krea Edit Prepare
 reuse their kept masks and latents without loading SAM3 or the VAE.
 
+#### Writer thinking
+With `thinking` on, `thinking_tokens` is the most the writer may think, and the answer keeps its own `max_tokens` room on
+top. GGUF and model-folder writers are made to answer when the thinking budget is spent. A single-file text encoder cannot
+be interrupted; if any writer still returns nothing or only a stub, the prompt is written again without thinking.
+
 #### Aspect closest to the input
 Both Format nodes offer **closest to input** in their aspect list. It picks the listed ratio and orientation nearest to
 the `image` input, or to the first frame or first reference loaded ahead of Format on the pipe, at the set megapixels.

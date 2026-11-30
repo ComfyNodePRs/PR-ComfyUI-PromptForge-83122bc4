@@ -477,7 +477,7 @@ def _writer_context(pipe, h3):
 
 
 def _write(encoder, service, config, system, text, images, video, seed, max_tokens, temperature, thinking=False,
-           top_p=.9, top_k=40, repetition_penalty=1.05, presence_penalty=.4):
+           top_p=.9, top_k=40, repetition_penalty=1.05, presence_penalty=.4, thinking_tokens=0):
     source = config.get("source", "safetensors")
     model_name = config.get("gguf_model", "auto") if source == "GGUF" else config.get("safetensors_model", "auto")
     # a resident video model starves the writer: the 9 GB encoder then streams from RAM at single-digit tok/s;
@@ -499,7 +499,7 @@ def _write(encoder, service, config, system, text, images, video, seed, max_toke
         image=images[0] if images else None, image2=images[1] if len(images) > 1 else None,
         image3=images[2] if len(images) > 2 else None, video=video, frame_count=16, seed=seed,
         clip=config.get("clip"), local_model_path=config.get("local_model_path", ""),
-        mmproj_path=config.get("mmproj_path", ""), disable_thinking=not thinking, auto_retry=False)
+        mmproj_path=config.get("mmproj_path", ""), disable_thinking=not thinking, auto_retry=False, thinking_budget=thinking_tokens)
     answer, thinking = service._split_thinking(result)
     return service._clean_prompt_output(answer), thinking
 
@@ -681,6 +681,17 @@ def _h3_issues(text, mode, context):
 
 
 UNCAPPED_TOKENS = 8192
+
+
+def _starved(answer, request):
+    """A reply the reasoning left unfinished or cut to a stub: a prompt holding every fact is not much shorter than its request."""
+    return len(answer.split()) < max(25, len(request.split()) * .6)
+
+
+_ALL_FACTS = ("Write the whole prompt: every fact above, none summarized or skipped. Do not hand the request back as it is: describe each person, garment, object and surface "
+              "in it with its shape, material, texture, colour, light and position. Finish only when all of them are written, the framing and camera the request gives included.")
+_ALL_TAGS = ("Write the whole tag line: tags for every fact above, none merged or skipped, the framing and camera included. Then tag the visible details of each subject, "
+             "surface, background and light it names; even a short request needs at least 40 tags. Finish only when all of them are tagged.")
 _REFERENCE_LABEL = {"image": "Picture", "video": "Video", "audio": "Audio"}
 
 
@@ -800,12 +811,10 @@ def _drop_unused_camera_rules(text, request):
 
 
 def _fit_to_idea(text, idea):
-    """Output limits are written for a short idea: a long one with many facts loses them to the word range, the two-body rule or the prop limit."""
+    """Output limits are written for a short idea: a long one with many facts loses them to the word range or the two-body rule."""
     words = len(idea.split())
     need = min(450, round(words * 2.4)) if words > 40 else 0
     text = re.sub(r"(# Output\n[^\n]*?)(\d+)-(\d+) words", lambda m: f"{m.group(1)}usually {m.group(2)}-{max(int(m.group(3)), need)} words, more when the request has more facts", text, count=1)
-    text = text.replace("One or two sentences,", "One paragraph,")
-    text = text.replace("and the two or three props in the frame", "and every prop and person the request names")
     if _CROWD.search(idea):
         text = text.replace("Keep two complete bodies: two heads, four arms, four legs.",
                             "Keep every person's body complete and separate (count each head, arms and legs); the main pair's torsos meet only at the named contact. People the request places in the background stay in the picture as small whole figures.")
@@ -837,12 +846,12 @@ _LENGTH_RULES = (
     (r"integrated_multimodal_description must be \d+-\d+ words[^.\n]*\. ", ""),
     (r" Total detailed_description \d+-\d+ words; never compress\.", " Never compress."),
     (r"(?m)^Main body, \d+-\d+ words for generation tasks", "Main body"),
-    (r"(?m)^- Short idea: add \d+-\d+ tags;[^.\n]*\.", "- Add as many tags as the scene supports."),
-    (r"(?m)^- Add \d+-\d+ environment tags, \d+-\d+ light tags, \d+-\d+ style tags", "- Add environment, light and style tags"),
 )
 
 
 def _without_length_rules(text, length=0):
+    if length:
+        text = re.sub(r"(?m)^- There is no (?:word|tag) limit\..*\n", "", text)
     for pattern, replacement in _LENGTH_RULES:
         if length:
             replacement = replacement.replace("as long as the scene needs", f"at most {length} words")
@@ -854,13 +863,11 @@ def _system_text(service, preset, context, style_prefix="", sections=None, negat
     """The writer's system prompt: the family template, then only the facts of this request."""
     seconds = float(context.get("duration") or 5)
     text = _without_length_rules(service.PROMPTFORGE_PRESETS[preset]["text"].replace("{video_seconds}", f"{seconds:.2f}"), length)
-    # the Order list asks for "two or three props": a small writer invents them (an apple, a pillow, a newspaper)
     text = _fit_to_idea(text, idea)
     if request is not None:
         text = _drop_unused_camera_rules(text, request)
         if preset == KREA_TWO_PEOPLE:
             text = _drop_unused_acts(text, request)
-    text = text.replace("and only the two or three props actually in frame", "and only the props the request names").replace("5. Place and the props in the frame.", "5. Place and only the props the request names.")
     if not explicit:
         text = _EXPLICIT_SECTIONS.sub("", text).replace("Start with: nsfw, anime style, 2d, flat colors.", "Start with: anime style, 2d, flat colors.").replace(_RATING, 'Rating: "safe".')
         # the Order list offers "open, pulled aside or off" for every garment; a small writer takes the offer
@@ -960,7 +967,9 @@ class ImagePromptWriter(io.ComfyNode):
                     io.Combo.Input("retries", options=["off", "1", "2", "3"], default="1",
                            tooltip="Extra tries when the written prompt fails the checks. The first try that passes is kept, no further copy is written."),
                     io.Int.Input("length_words", default=0, min=0, max=4000, step=20, optional=True, display_mode=io.NumberDisplay.slider,
-                                 tooltip="Longest prompt in words (tags for Anima). 0 = uncapped: no word ranges are given to the writer and it may use max_tokens or more.")],
+                                 tooltip="Longest prompt in words (tags for Anima). 0 = uncapped: no word ranges are given to the writer and it may use max_tokens or more."),
+                    io.Int.Input("thinking_tokens", default=2048, min=256, max=16384, step=256, optional=True,
+                                 tooltip="With thinking on: the most the writer may think, on top of the room for its answer. A GGUF or model-folder writer is made to answer when it is spent.")],
             outputs=[Pipe.Output("pipe"), io.String.Output("text")])
 
     @classmethod
@@ -969,7 +978,7 @@ class ImagePromptWriter(io.ComfyNode):
 
     @classmethod
     def execute(cls, pipe=None, writer_model=None, writer_preset="auto", seed=1, max_tokens=4096, temperature=.55, top_p=.9, top_k=40, repetition_penalty=1.05, presence_penalty=.4, retries="1", checks="strict", thinking="off",
-                style_prefix="", text=None, length_words=0):
+                style_prefix="", text=None, length_words=0, thinking_tokens=2048):
         pipe = ensure_pipe(pipe, family="minimax_h3" if cls.H3 else "image")
         if text and not _prompt(pipe).get("text"):
             pipe = _store_prompt(pipe, "raw", text, "")
@@ -1024,13 +1033,13 @@ class ImagePromptWriter(io.ComfyNode):
                          "Camera facts become framing and angle tags (full body, from side); never a camera tag, the model draws the object."
                          + ("" if explicit else " Tag every garment each person wears.") + "\n\n" + user_text)
         elif prompt.get("source") == "action":
-            user_text = ("Condense this brief into affirmative scene description. Keep every position, contact and camera "
-                         "fact. Lines with NOT, never, without or no are constraints: describe the state they ask for and "
+            user_text = ("Write this brief out in full as affirmative scene description. Keep every fact, each position, contact and camera "
+                         "detail included. Lines with NOT, never, without or no are constraints: describe the state they ask for and "
                          "leave those words out. Write a camera only when the brief gives one." + ("" if explicit else " Name what each person wears, with colour and material.") + "\n\n" + user_text)
         elif prompt.get("source") == "idea":
             if not cls.H3:
                 what = "tags" if pipe["family"] == "anima" else "prompt"
-                user_text = (f"Write the {what} for this request. Every fact it states belongs in the {what}, in plain words, and nothing it does not state is added. "
+                user_text = (f"Write the {what} for this request. Every fact it states belongs in the {what}, in plain words, and no subject, prop or action it does not state is added. "
                              "Where it says to keep something unchanged, keep it.\n\nRequest:\n" + user_text)
             if not explicit:
                 user_text += "\n\nName what each person wears, with colour and material." if pipe["family"] != "anima" else "\n\nTag every garment each person wears."
@@ -1038,9 +1047,12 @@ class ImagePromptWriter(io.ComfyNode):
             user_text = _advanced.INSTRUCTION + (_advanced.VIDEO_INSTRUCTION if cls.H3 else "") + "\n\n" + user_text
         if cls.H3:
             user_text += "\n\n" + _clip_length_line(float(context.get("duration") or 5))
+        elif not length_words:
+            # as with the clip length, a small writer follows what the request ends with
+            user_text += "\n\n" + (_ALL_TAGS if pipe["family"] == "anima" else _ALL_FACTS)
         request_key = _request_key(system_base, sound_base, user_text, prompt, writer_model, preset, mode, pipe["family"], context.get("duration"), context.get("references"),
                                    context.get("descriptions"), int(seed), attempts, temperature, top_p, top_k, repetition_penalty, presence_penalty, reply_tokens, thinking,
-                                   checks, video, *images)
+                                   checks, thinking_tokens, video, *images)
         if request_key in _WRITTEN:
             _WRITTEN.move_to_end(request_key)
             saved = _WRITTEN[request_key]
@@ -1056,7 +1068,12 @@ class ImagePromptWriter(io.ComfyNode):
                 system = system_base + ("\n\n" + feedback if feedback else "")
                 text, thought = _write(encoder, service, writer_model, system, user_text, images, video,
                                        attempt_seed, reply_tokens, temperature, thinking == "on",
+                                       top_p, top_k, repetition_penalty, presence_penalty, thinking_tokens)
+                if thinking == "on" and _starved(text, prompt.get("text", "")):
+                    print(f"[PromptForge] thinking left a reply of only {len(text.split())} words; writing it again without thinking.", flush=True)
+                    direct, _ = _write(encoder, service, writer_model, system, user_text, images, video, attempt_seed, reply_tokens, temperature, False,
                                        top_p, top_k, repetition_penalty, presence_penalty)
+                    text = max(text, direct, key=lambda reply: len(reply.split()))
                 text = _strip_context_echo(text)
                 if pipe["family"] == "anima":
                     text = _clean_tags(text)

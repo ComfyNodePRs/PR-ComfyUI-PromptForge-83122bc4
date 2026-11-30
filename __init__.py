@@ -2306,7 +2306,10 @@ class PROMPTFORGE_PromptEnhancer:
     # ------------------------------------------------------------------ #
     # Generation dispatch
     # ------------------------------------------------------------------ #
-    def _generate(self, full_prompt, system_prompt, user_prompt, mode, engine, model_name, quantization, context_size, gpu_layers, batch_size, ubatch_size, kv_cache_type, offload_kqv, swa_full, flash_attn, max_tokens, temperature, top_p, top_k, num_beams, repetition_penalty, presence_penalty, image, image2, image3, video, frame_count, seed, clip, local_model_path, mmproj_path, disable_thinking, auto_retry, min_chars=20):
+    def _generate(self, full_prompt, system_prompt, user_prompt, mode, engine, model_name, quantization, context_size, gpu_layers, batch_size, ubatch_size, kv_cache_type, offload_kqv, swa_full, flash_attn, max_tokens, temperature, top_p, top_k, num_beams, repetition_penalty, presence_penalty, image, image2, image3, video, frame_count, seed, clip, local_model_path, mmproj_path, disable_thinking, auto_retry, min_chars=20, thinking_budget=0):
+        # max_tokens is the room for the answer; reasoning gets its own on top, so it cannot eat the answer's
+        thinking_budget = 0 if disable_thinking else int(thinking_budget)
+        max_tokens = int(max_tokens) + thinking_budget
         try:
             if engine == "gguf":
                 return self._generate_gguf(
@@ -2319,7 +2322,7 @@ class PROMPTFORGE_PromptEnhancer:
                     num_beams=num_beams, repetition_penalty=repetition_penalty, presence_penalty=presence_penalty, seed=seed,
                     image=image, image2=image2, image3=image3, video=video, frame_count=frame_count,
                     local_model_path=local_model_path, mmproj_path=mmproj_path,
-                    disable_thinking=disable_thinking, auto_retry=auto_retry, min_chars=min_chars,
+                    disable_thinking=disable_thinking, auto_retry=auto_retry, min_chars=min_chars, thinking_budget=thinking_budget,
                 )
             return self._generate_text_encoder(
                 full_prompt=full_prompt, system_prompt=system_prompt, user_prompt=user_prompt,
@@ -2328,7 +2331,7 @@ class PROMPTFORGE_PromptEnhancer:
                 num_beams=num_beams, repetition_penalty=repetition_penalty, presence_penalty=presence_penalty,
                 image=image, image2=image2, image3=image3, video=video, frame_count=frame_count,
                 seed=seed, clip=clip, local_model_path=local_model_path,
-                disable_thinking=disable_thinking, auto_retry=auto_retry, min_chars=min_chars,
+                disable_thinking=disable_thinking, auto_retry=auto_retry, min_chars=min_chars, thinking_budget=thinking_budget,
             )
         finally:
             gc.collect()
@@ -2338,7 +2341,7 @@ class PROMPTFORGE_PromptEnhancer:
     # ------------------------------------------------------------------ #
     # GGUF / llama.cpp engine
     # ------------------------------------------------------------------ #
-    def _generate_gguf(self, full_prompt, system_prompt, user_prompt, mode, model_name, quantization, context_size, gpu_layers, batch_size, ubatch_size, kv_cache_type, offload_kqv, swa_full, flash_attn, max_tokens, temperature, top_p, top_k, num_beams, repetition_penalty, presence_penalty, seed, image, image2, image3, video, frame_count, local_model_path, mmproj_path, disable_thinking, auto_retry, min_chars=20):
+    def _generate_gguf(self, full_prompt, system_prompt, user_prompt, mode, model_name, quantization, context_size, gpu_layers, batch_size, ubatch_size, kv_cache_type, offload_kqv, swa_full, flash_attn, max_tokens, temperature, top_p, top_k, num_beams, repetition_penalty, presence_penalty, seed, image, image2, image3, video, frame_count, local_model_path, mmproj_path, disable_thinking, auto_retry, min_chars=20, thinking_budget=0):
         entry = None
         gguf_path = None
         eff_local = (local_model_path or "").strip() or _local_model_option(model_name)
@@ -2411,10 +2414,14 @@ class PROMPTFORGE_PromptEnhancer:
             from llama_cpp import llama_chat_format
             model_name_lower = f"{gguf_path.name} {(entry or {}).get('name', '')}".lower()
             handler_name = _gguf_vision_handler(model_name_lower)
+            # newer Qwen releases keep the 3.5 architecture under other names; only its handler can open a reasoning block
+            if not disable_thinking and str(_gguf_metadata(gguf_path).get("general.architecture", "")).startswith("qwen35"):
+                handler_name = "Qwen35ChatHandler"
             handler_cls = getattr(llama_chat_format, handler_name, None)
             if handler_cls is None:
                 raise ValueError(f"[PromptForge] this llama-cpp-python build has no {handler_name}; upgrade llama-cpp-python for this vision architecture.")
-            llama_kwargs["chat_handler"] = handler_cls(clip_model_path=str(mmproj), verbose=False)
+            switch = {"enable_thinking": not disable_thinking} if handler_name in ("Qwen35ChatHandler", "Gemma4ChatHandler") else {}
+            llama_kwargs["chat_handler"] = handler_cls(clip_model_path=str(mmproj), verbose=False, **switch)
         else:
             metadata = _gguf_metadata(gguf_path)
             if "tokenizer.chat_template" not in metadata:
@@ -2490,7 +2497,8 @@ class PROMPTFORGE_PromptEnhancer:
             # the vision chat handler renders its own template: fold the system turn into the user turn and ask for no thought channel
             if (system_prompt or "").strip():
                 user_text_value = f"{system_prompt.strip()}\n\n{user_text_value}".strip()
-            user_text_value += "\n\nIMPORTANT: Return the final prompt directly. Do not use a thought channel. Do not write reasoning."
+            if disable_thinking:
+                user_text_value += "\n\nIMPORTANT: Return the final prompt directly. Do not use a thought channel. Do not write reasoning."
         if images:
             content = [{"type": "text", "text": user_text_value}]
             content.extend({"type": "image_url", "image_url": {"url": self._pil_data_url(p)}} for p in images)
@@ -2531,6 +2539,17 @@ class PROMPTFORGE_PromptEnhancer:
             completion_kwargs["messages"] = messages
             if disable_thinking and "reasoning_budget" in supported:
                 completion_kwargs["reasoning_budget"] = 0
+
+        if thinking_budget and "reasoning_budget" in supported:
+            template = llm.metadata.get("tokenizer.chat_template") or ""
+            tags = ("<think>", "</think>") if "<think>" in template else ("<|channel>thought", "<channel|>") if "<|channel>" in template else None
+            if tags:
+                # llama.cpp closes the reasoning block itself once the budget is spent, and the answer follows
+                completion_kwargs.update(reasoning_budget=thinking_budget, reasoning_start=tags[0], reasoning_end=tags[1],
+                                         reasoning_budget_message="\nThat is enough planning. Now the finished answer.\n",
+                                         # the Qwen vision handler renders the prompt itself and opens the block there
+                                         reasoning_start_in_prompt=completion_kwargs["prompt"].rstrip().endswith(tags[0]) if chat_template
+                                         else bool(images) and handler_name == "Qwen35ChatHandler")
 
         def attempt(seed_value):
             import comfy.utils as comfy_utils
@@ -2576,7 +2595,7 @@ class PROMPTFORGE_PromptEnhancer:
     # ------------------------------------------------------------------ #
     # Text encoder engines (native ComfyUI CLIP route / bitsandbytes route)
     # ------------------------------------------------------------------ #
-    def _generate_text_encoder(self, full_prompt, system_prompt, user_prompt, mode, model_name, quantization, max_tokens, temperature, top_p, top_k, num_beams, repetition_penalty, presence_penalty, image, image2, image3, video, frame_count, seed, clip, local_model_path, disable_thinking, auto_retry, min_chars=20):
+    def _generate_text_encoder(self, full_prompt, system_prompt, user_prompt, mode, model_name, quantization, max_tokens, temperature, top_p, top_k, num_beams, repetition_penalty, presence_penalty, image, image2, image3, video, frame_count, seed, clip, local_model_path, disable_thinking, auto_retry, min_chars=20, thinking_budget=0):
         if clip is not None:
             enhanced = self._generate_with_clip(
                 system_prompt=system_prompt, user_prompt=user_prompt or full_prompt, mode=mode, max_tokens=max_tokens, temperature=temperature,
@@ -2745,8 +2764,22 @@ class PROMPTFORGE_PromptEnhancer:
                         text = tokenizer.decode(input_ids[0, input_len:], skip_special_tokens=True)
                         return len(text) > 900 and _hard_loop(text)
 
+                # the chat template may open the reasoning block itself, so the reply alone does not show it
+                opened = chat.rstrip().endswith("<think>")
+                close_ids = tokenizer.encode("</think>", add_special_tokens=False)
+
+                class _ThinkingBudget(LogitsProcessor):
+                    def __call__(self, input_ids, scores):
+                        written = input_ids[0, input_len:]
+                        if len(written) >= thinking_budget and not (written == close_ids[0]).any():
+                            scores = torch.full_like(scores, -torch.inf)
+                            scores[:, close_ids[0]] = 0
+                        return scores
+
                 kwargs["stopping_criteria"] = StoppingCriteriaList([_LoopStop()])
                 kwargs["logits_processor"] = LogitsProcessorList([_FiniteLogits()])
+                if thinking_budget and opened and len(close_ids) == 1:
+                    kwargs["logits_processor"].append(_ThinkingBudget())
 
                 def attempt(seed_value):
                     torch.manual_seed(seed_value)
@@ -2755,7 +2788,7 @@ class PROMPTFORGE_PromptEnhancer:
                     tokens = outputs.shape[-1] - input_len
                     if tokens:
                         print(f"[PromptForge] safetensors generated {tokens} tokens in {time.time() - started:.1f}s.")
-                    return tokenizer.decode(outputs[0, input_len:], skip_special_tokens=True)
+                    return ("<think>" if opened else "") + tokenizer.decode(outputs[0, input_len:], skip_special_tokens=True)
 
                 return _generate_checked(attempt, seed, min_chars, auto_retry)
             except RuntimeError as exc:
@@ -2848,15 +2881,18 @@ class PROMPTFORGE_PromptEnhancer:
                 presence_penalty=presence_penalty,
             )
 
+        # Qwen encoders open the reasoning block in the prompt; without the tag an unfinished thought would read as the answer
+        opened = "<think>" if not disable_thinking and _tokens_text(clip, tokens).rstrip().endswith("<think>") else ""
+
         def attempt(seed_value):
             try:
-                return clip.decode(run(effective_top_p, seed_value), skip_special_tokens=True)
+                return opened + clip.decode(run(effective_top_p, seed_value), skip_special_tokens=True)
             except AttributeError as exc:
                 raise ValueError("[PromptForge] this text encoder cannot generate text (CLIP/T5-style encoder). Use a Qwen / Gemma LLM encoder, or a safetensors/GGUF model.") from exc
             except RuntimeError as exc:
                 if effective_top_p < 1.0 and "single memory location" in str(exc):
                     print("[PromptForge] ComfyUI's CLIP sampler hit a torch overlap error on top_p; retrying with top_p=1.0 (temperature, top_k, repetition and seed still apply).")
-                    return clip.decode(run(1.0, seed_value), skip_special_tokens=True)
+                    return opened + clip.decode(run(1.0, seed_value), skip_special_tokens=True)
                 raise
 
         return _generate_checked(attempt, seed, min_chars, auto_retry)
