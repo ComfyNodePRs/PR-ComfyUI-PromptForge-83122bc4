@@ -416,7 +416,7 @@ be interrupted; if any writer still returns nothing or only a stub, the prompt i
 
 #### Agentic writing (beta)
 Turn `agentic` on in either Prompt Writer to write in three turns instead of one reply. The writer reasons freely before
-each answer, which llama.cpp then holds to a JSON format. **Understand** reads whatever you typed (loose words, ideas,
+each answer in a JSON format (llama.cpp enforces the format on a retry when an answer does not fit it). **Understand** reads whatever you typed (loose words, ideas,
 instructions or asks to the writer) into facts to keep, asks to carry out and rules for the mode. **Write** turns that
 into one paragraph, the H3 sections or a tag line. **Edit** judges the draft sentence by sentence (tag by tag for Anima)
 and its cuts, replacements and additions are applied to the draft, so the rest stays word for word (`revisions` rounds).

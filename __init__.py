@@ -567,6 +567,53 @@ def _generate_checked(attempt, seed, min_chars, auto_retry, tries=3):
     return texts[-1]
 
 
+def _fits_schema(value, schema):
+    """Whether parsed JSON has the keys, types and list sizes the schema asks for."""
+    kind = schema.get("type")
+    if kind == "object":
+        return isinstance(value, dict) and all(name in value and _fits_schema(value[name], part) for name, part in schema["properties"].items())
+    if kind == "array":
+        return (isinstance(value, list) and schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", len(value))
+                and all(_fits_schema(item, schema["items"]) for item in value))
+    if kind == "integer":
+        return isinstance(value, int)
+    return isinstance(value, str) and value in schema.get("enum", [value])
+
+
+def _read_reply(reply, schema):
+    """The reply's object when it fits the schema, else None. Slips of form that lose nothing are accepted."""
+    reply = re.sub(r"(?s)<think>.*?</think>", "", reply).strip()
+    if "<think>" in reply:
+        return None
+    fields = schema["properties"]
+    texts = all(part.get("type") == "string" and "enum" not in part for part in fields.values())
+    found = re.search(r"(?s)\{.*\}", reply)
+    data = None
+    if found:
+        try:
+            # a writer leaves line breaks inside strings
+            data = json.loads(found.group(0), strict=False)
+        except ValueError:
+            pass
+    if data is None and texts and reply.endswith("}") == reply.startswith("{"):
+        # only text is asked for: take what follows each field name, with or without its quotes, or a lone field's bare text
+        pieces = re.split(rf'(?m)(?:^|[{{,])\s*"?({"|".join(fields)})"?\s*:', reply)
+        data = {name: text.strip().rstrip("}").strip().rstrip(",").strip().strip('"').strip() for name, text in zip(pieces[1::2], pieces[2::2])}
+        if not data and len(fields) == 1 and not reply.startswith("{"):
+            data = {next(iter(fields)): reply}
+        data = data if all(data.values()) else None
+    if isinstance(data, dict):
+        for name, part in fields.items():
+            if part.get("type") != "array":
+                continue
+            if name not in data and not part.get("minItems"):
+                data[name] = []
+            elif isinstance(data.get(name), str) and part["items"].get("type") == "string":
+                # a tag list sent as one line
+                data[name] = [item.strip() for item in data[name].split(",") if item.strip()][:part.get("maxItems")]
+    return data if data and _fits_schema(data, schema) else None
+
+
 # MiniMax H3 modes: how many images the mode can use, whether a reference video is allowed, and each image's role.
 # Labels follow the H3 text encoder: <Picture i> / <Video k> are 1-based per type in connection order, gaps closed up.
 _MINIMAX_MODES = {
@@ -2599,7 +2646,7 @@ class PROMPTFORGE_PromptEnhancer:
         return enhanced
 
     def _json_turn(self, llm, chat_template, pictures, max_tokens, top_p, top_k, repetition_penalty):
-        """turn(messages, schema, temperature, seed, think) on a loaded model: the next reply, held to the JSON schema by a grammar.
+        """turn(messages, schema, temperature, seed, think) on a loaded model: the next reply, as JSON that fits the schema.
 
         With `think` tokens the model reasons freely first. A text model does it in its own reasoning block; the vision chat
         handler cannot be resumed after one, so with pictures it is a short plain-text pass ahead of the reply.
@@ -2622,12 +2669,14 @@ class PROMPTFORGE_PromptEnhancer:
                 parts.append(choice.get("text") or choice.get("delta", {}).get("content") or "")
                 finish = choice.get("finish_reason") or finish
                 progress.update_absolute(min(count, budget), budget)
+                if not count % 64 and _hard_loop("".join(parts)):
+                    finish = "loop"
+                    break
             print(f"[PromptForge] writer pass: {len(parts)} tokens in {time.time() - started:.1f}s.", flush=True)
             return "".join(parts), finish
 
         def turn(messages, schema, temperature, seed, think=0):
             kwargs = {"temperature": temperature, "top_p": top_p, "top_k": top_k, "repeat_penalty": repetition_penalty, "seed": seed}
-            grammar = LlamaGrammar.from_json_schema(json.dumps(schema))
             if chat_template:
                 reasons = bool(think) and "<think>" in chat_template
                 prompt = render_jinja_template([messages], chat_template=chat_template, add_generation_prompt=True, bos_token="", eos_token="",
@@ -2635,7 +2684,7 @@ class PROMPTFORGE_PromptEnhancer:
                 if reasons:
                     thought = generate(llm.create_completion, think, prompt=prompt, stop=["</think>", *stops], **kwargs)[0]
                     prompt += thought.rstrip() + "\n</think>\n\n"
-                reply, finish = generate(llm.create_completion, limit, prompt=prompt, grammar=grammar, stop=stops, **kwargs)
+                call, request = llm.create_completion, {"prompt": prompt, "stop": stops}
             else:
                 if pictures:
                     # the pictures travel with the first request of the conversation
@@ -2645,12 +2694,21 @@ class PROMPTFORGE_PromptEnhancer:
                     ask = "\n\nFirst think this turn through in a few short sentences of plain text. No JSON yet."
                     last = messages[-1]["content"]
                     last = last + ask if isinstance(last, str) else [*last, {"type": "text", "text": ask}]
-                    thought = generate(llm.create_chat_completion, min(think, 512), messages=[*messages[:-1], {"role": "user", "content": last}], **kwargs)[0]
-                    messages = [*messages, {"role": "assistant", "content": thought}, {"role": "user", "content": "Now answer this turn with only its JSON."}]
-                reply, finish = generate(llm.create_chat_completion, limit, messages=messages, grammar=grammar, **kwargs)
-            if finish == "length":
-                raise ValueError(f"[PromptForge] a writer turn ran past {limit} tokens, which usually means it looped; run it again with another seed.")
-            return reply.strip()
+                    thought = generate(llm.create_chat_completion, min(think, 768), messages=[*messages[:-1], {"role": "user", "content": last}], **kwargs)[0]
+                    again = f"Now answer the turn above, not the whole task: only its JSON object, with exactly these keys: {', '.join(schema['properties'])}."
+                    messages = [*messages, {"role": "assistant", "content": thought}, {"role": "user", "content": again}]
+                call, request = llm.create_chat_completion, {"messages": messages}
+            # grammar sampling writes about a third as fast, so the first try is free text; one that does not fit is written
+            # again under the grammar. A reply that repeats itself is dropped, each retry pushed harder off the repeat.
+            for attempt in range(3):
+                held = {"grammar": LlamaGrammar.from_json_schema(json.dumps(schema))} if attempt else {}
+                reply, finish = generate(call, limit, **held, **request,
+                                         **{**kwargs, "seed": seed + 7919 * attempt, "repeat_penalty": repetition_penalty + .05 * attempt})
+                data = None if finish in ("length", "loop") else _read_reply(reply, schema)
+                if data is not None:
+                    return json.dumps(data, ensure_ascii=False)
+                print(f"[PromptForge] writer reply {'looped' if finish in ('length', 'loop') else 'did not fit the format'} (try {attempt + 1} of 3).", flush=True)
+            raise ValueError("[PromptForge] the writer failed one turn three times; change the seed or turn agentic off for this request.")
 
         return turn
 
