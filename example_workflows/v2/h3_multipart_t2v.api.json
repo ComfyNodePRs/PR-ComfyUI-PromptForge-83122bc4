@@ -25,7 +25,7 @@
       "balance": false,
       "balance_floor": 0.0,
       "pipe": [
-        "1",
+        "7",
         0
       ],
       "model": [
@@ -109,7 +109,7 @@
       "megapixels": 0.5,
       "orientation": "landscape",
       "pipe": [
-        "5",
+        "1",
         0
       ]
     },
@@ -163,7 +163,7 @@
       "music": "N/A",
       "generation": "minimax",
       "pipe": [
-        "7",
+        "5",
         0
       ],
       "idea_advanced": ""

@@ -1,6 +1,8 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
+import { pasteNode, pasteWindow } from "./promptforge_paste.js";
+
 const NODE = "PROMPTFORGE_LoadImage";
 
 function el(tag, style = {}, props = {}) {
@@ -47,9 +49,19 @@ function showHistory(onRestore) {
 
 const BUTTON = { cursor: "pointer", padding: "3px 10px", borderRadius: "4px", border: "1px solid var(--border-color, #555)", background: "var(--comfy-input-bg, #333)", color: "var(--input-text, #ddd)" };
 
+async function upload(file) {
+  const body = new FormData();
+  body.append("image", file);
+  body.append("type", "input");
+  const reply = await api.fetchApi("/upload/image", { method: "POST", body });
+  if (reply.status !== 200) throw new Error(`Upload failed (${reply.status})`);
+  const saved = await reply.json();
+  return `${saved.subfolder ? saved.subfolder + "/" : ""}${saved.name}`;
+}
+
 function chooseImage(current) {
   return new Promise((resolve) => {
-    const done = (value) => { library.destroy(); backdrop.remove(); document.removeEventListener("keydown", onKey, true); resolve(value); };
+    const done = (value) => { unpaste(); library.destroy(); backdrop.remove(); document.removeEventListener("keydown", onKey, true); resolve(value); };
     const onKey = (event) => { if (event.key === "Escape" && !document.querySelector("[data-pf-nested]")) { event.stopPropagation(); done(null); } };
     document.addEventListener("keydown", onKey, true);
     const backdrop = el("div", { position: "fixed", inset: "0", zIndex: 10001, background: "rgba(0,0,0,.6)", display: "flex", alignItems: "center", justifyContent: "center" });
@@ -59,26 +71,19 @@ function chooseImage(current) {
     backdrop.addEventListener("pointerdown", (event) => event.stopPropagation());
     backdrop.addEventListener("click", (event) => { if (event.target === backdrop) done(null); });
 
-    const upload = el("button", BUTTON, { textContent: "Upload…" });
+    const unpaste = pasteWindow(["image"], async ([file]) => done(await upload(file)));
+    const browse = el("button", BUTTON, { textContent: "Upload…" });
     const close = el("button", BUTTON, { textContent: "Close" });
     close.addEventListener("click", () => done(null));
-    upload.addEventListener("click", () => {
+    browse.addEventListener("click", () => {
       const picker = el("input", {}, { type: "file", accept: "image/*" });
       picker.addEventListener("change", async () => {
         const file = picker.files[0];
-        if (!file) return;
-        const body = new FormData();
-        body.append("image", file);
-        body.append("type", "input");
-        const reply = await api.fetchApi("/upload/image", { method: "POST", body });
-        if (reply.status === 200) {
-          const saved = await reply.json();
-          done(`${saved.subfolder ? saved.subfolder + "/" : ""}${saved.name}`);
-        }
+        if (file) done(await upload(file));
       });
       picker.click();
     });
-    const library = createLibrary(card, { onPick: done, current, extraControls: [upload, close] });
+    const library = createLibrary(card, { onPick: done, current, extraControls: [browse, close] });
     library.focus();
   });
 }
@@ -145,6 +150,11 @@ app.registerExtension({
         show();
         node.setDirtyCanvas(true, true);
       };
+      pasteNode(node, frame, ["image"], async ([file]) => {
+        imageWidget.value = await upload(file);
+        show();
+        node.setDirtyCanvas(true, true);
+      });
       choose.addEventListener("click", pick);
       picture.addEventListener("click", pick);
       save.addEventListener("click", async () => {

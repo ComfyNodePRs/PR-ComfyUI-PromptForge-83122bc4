@@ -1,6 +1,7 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { createLibrary } from "./promptforge_library.js";
+import { pasteNode, pasteWindow } from "./promptforge_paste.js";
 
 const NODE = "PROMPTFORGE_V2_REFERENCES_MANAGER";
 const CARD = "application/x-promptforge-reference"; // the drag type of a card being reordered
@@ -270,11 +271,12 @@ function replace(node, index, kind, redraw) {
   picker.addEventListener("change", async () => { if (picker.files[0]) set(await upload(picker.files[0])); });
   if (kind !== "image") return picker.click();
   const own = element("button", { textContent: "Upload a file…", type: "button" });
-  const close = openLibrary("Click the picture to use instead.", (name) => { set(name); close(); }, [own]);
+  const close = openLibrary("Click the picture to use instead, or paste one with Ctrl+V.", (name) => { set(name); close(); },
+    async ([file]) => { set(await upload(file)); close(); }, [own]);
   own.addEventListener("click", () => { picker.addEventListener("change", close, { once: true }); picker.click(); });
 }
 
-function openLibrary(hint, onPick, extraControls = []) {
+function openLibrary(hint, onPick, onPaste, extraControls = []) {
   const backdrop = element("div");
   backdrop.style.cssText = "position:fixed;inset:0;z-index:10001;background:#0009;display:flex;align-items:center;justify-content:center";
   const card = element("div");
@@ -288,7 +290,8 @@ function openLibrary(hint, onPick, extraControls = []) {
   card.append(bar);
   backdrop.append(card);
   let library;
-  const cleanup = () => { library?.destroy(); backdrop.remove(); };
+  const unpaste = pasteWindow(["image"], (files) => onPaste(files, count));
+  const cleanup = () => { library?.destroy(); unpaste(); backdrop.remove(); };
   close.onclick = cleanup;
   library = createLibrary(card, { current: "", extraControls, onPick: (name) => onPick(name, count) });
   backdrop.addEventListener("pointerdown", (event) => event.stopPropagation());
@@ -297,14 +300,29 @@ function openLibrary(hint, onPick, extraControls = []) {
   return cleanup;
 }
 
+function append(node, kind, file) {
+  const items = read(node);
+  items.push({ kind, file, name: `${kind} ${items.filter((item) => item.kind === kind).length + 1}`, description: "", enabled: true });
+  write(node, items);
+}
+
+// dropped and pasted files go to the lane of their own type
+async function addFiles(node, files, redraw) {
+  for (const file of files) {
+    const path = await upload(file);
+    append(node, file.type.startsWith("video") ? "video" : file.type.startsWith("audio") ? "audio" : "image", path);
+  }
+  redraw();
+}
+
 function pickFromLibrary(node, redraw) {
-  openLibrary("Click pictures to add them; Close when done.", (name, status) => {
-    const items = read(node);
-    items.push({ kind: "image", file: name, name: `image ${items.filter((item) => item.kind === "image").length + 1}`, description: "", enabled: true });
-    write(node, items);
+  const add = (name, status) => {
+    append(node, "image", name);
     redraw();
-    status.textContent = `Added ${name}. Click more or Close.`;
-  });
+    status.textContent = `Added ${name}. Click more, paste with Ctrl+V or Close.`;
+  };
+  openLibrary("Click pictures to add them, or paste with Ctrl+V; Close when done.", add,
+    async (files, status) => { for (const file of files) add(await upload(file), status); });
 }
 
 function build(node) {
@@ -321,15 +339,9 @@ function build(node) {
   root.addEventListener("drop", async (event) => {
     if (!event.dataTransfer.files.length) return;
     event.preventDefault();
-    const items = read(node);
-    for (const file of event.dataTransfer.files || []) {
-      const kind = file.type.startsWith("video") ? "video" : file.type.startsWith("audio") ? "audio" : "image";
-      const path = await upload(file);
-      items.push({ kind, file: path, name: `${kind} ${items.filter((item) => item.kind === kind).length + 1}`, description: "", enabled: true });
-    }
-    write(node, items);
-    redraw();
+    await addFiles(node, event.dataTransfer.files, redraw);
   });
+  pasteNode(node, root, ["image", "video", "audio"], (files) => addFiles(node, files, redraw));
   node.addDOMWidget("reference_lanes", "promptforge_refs", root, { serialize: false, getMinHeight: () => 760 });
 
   const redraw = () => {
@@ -348,12 +360,7 @@ function build(node) {
       add.style.padding = "0 8px";
       add.textContent = `+ ${lane.slice(0, -1)}`;
       picker.addEventListener("change", async () => {
-        const current = read(node);
-        for (const file of picker.files || []) {
-          const path = await upload(file);
-          current.push({ kind, file: path, name: `${kind} ${current.filter((item) => item.kind === kind).length + 1}`, description: "", enabled: true });
-        }
-        write(node, current);
+        for (const file of picker.files || []) append(node, kind, await upload(file));
         redraw();
       });
       head.append(add, picker);
@@ -368,7 +375,7 @@ function build(node) {
       grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:6px";
       const entries = items.map((item, index) => ({ item, index })).filter(({ item }) => item.kind === kind);
       for (const entry of entries) grid.append(card(node, entry.item, entry.index, redraw));
-      const hint = element("div", { textContent: "drop files here" });
+      const hint = element("div", { textContent: "drop files here or paste with Ctrl+V" });
       hint.style.cssText = "grid-column:1/-1;text-align:center;font:11px sans-serif;opacity:.45;border:1px dashed #fff3;border-radius:6px;padding:8px";
       group.append(grid, entries.length ? hint : hint);
       list.append(group);

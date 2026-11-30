@@ -24,7 +24,7 @@
       "balance": false,
       "balance_floor": 0.0,
       "pipe": [
-        "1",
+        "10",
         0
       ],
       "model": [
@@ -78,11 +78,11 @@
       "height": 1024,
       "batch_size": 1,
       "pipe": [
-        "3",
+        "1",
         0
       ],
       "model": [
-        "3",
+        "1",
         1
       ]
     },
@@ -261,7 +261,7 @@
       "music": "N/A",
       "generation": "image",
       "pipe": [
-        "10",
+        "3",
         0
       ],
       "idea_advanced": ""

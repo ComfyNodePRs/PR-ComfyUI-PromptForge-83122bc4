@@ -230,9 +230,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 """
+import hashlib
 import math
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from threading import Lock
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.nn.functional as F
@@ -249,6 +252,10 @@ from comfy_api.latest import io
 from .contracts import schema as nodes_schema, PIPE, ensure_pipe, evolve, require
 
 Pipe = io.Custom(PIPE)
+
+# the last reference latents of each VAE: a new seed upstream reruns Edit Prepare on the same pictures, and encoding loads the VAE
+_LATENTS = WeakKeyDictionary()
+KEPT_LATENTS = 8
 
 
 def _imgids_offset(bs, frame, gh, gw, th, tw, device):
@@ -318,11 +325,16 @@ def _crop_to_mask(image, mask):
     return image[:, top:bottom, left:right], mask[None, top:bottom, left:right]
 
 
-def _fit_encode_image(image, vae, H, W, cache, key, fit_mode="crop"):
-    key = key + (fit_mode,)
-    if key not in cache:
-        cache[key] = vae.encode(_fit_reference(image, H, W, fit_mode)[..., :3].clamp(0, 1))
-    return cache[key]
+def _fit_encode_image(image, vae, H, W, fit_mode="crop"):
+    pixels = _fit_reference(image, H, W, fit_mode)[..., :3].clamp(0, 1)
+    key = (tuple(pixels.shape), hashlib.sha1(pixels.detach().cpu().contiguous().float().numpy().tobytes()).hexdigest())
+    latents = _LATENTS.setdefault(vae, OrderedDict())
+    if key not in latents:
+        latents[key] = vae.encode(pixels)
+        while len(latents) > KEPT_LATENTS:
+            latents.popitem(last=False)
+    latents.move_to_end(key)
+    return latents[key].clone()
 
 
 class ReferenceBias:
@@ -599,8 +611,8 @@ class KreaEditPrepare(io.ComfyNode):
             cropped = [reference if reference_mask is None else _crop_to_mask(reference, reference_mask) for reference, reference_mask in zip(references, masks)]
             references = [reference for reference, _ in cropped]
             masks = [None if reference_mask is None else crop_mask for reference_mask, (_, crop_mask) in zip(masks, cropped)]
-        source_latents = [_fit_encode_image(ref, pipe["artifacts"]["vae"], fmt["height"] // 8, fmt["width"] // 8,
-                                            {}, (), fit_mode) for ref in references]
+        source_latents = [_fit_encode_image(ref, pipe["artifacts"]["vae"], fmt["height"] // 8, fmt["width"] // 8, fit_mode)
+                          for ref in references]
         settings = {"fit_mode": fit_mode, "position": position, "position_a": position_a,
                         "ref_boost": ref_boost, "ref_boost_a": ref_boost_a, "grounding_px": grounding_px}
         text_references = []

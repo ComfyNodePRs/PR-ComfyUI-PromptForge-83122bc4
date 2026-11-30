@@ -395,6 +395,23 @@ adds the source-reference path and can also apply NAG for the edit and transfer 
 ### PromptForge MOSS Edit Encode / Krea Edit Encode (`PROMPTFORGE_MossEditEncode`, `PROMPTFORGE_KreaEditEncode`)
 Edit conditioning for both CFG passes in one node. The MOSS node VAE-encodes the reference images into reference latents and attaches them to the positive and to the negative, each with its own image strength (the strength scales the text-encoder vision tokens, so it only applies to the ai-toolkit formats or when no VAE is connected). The Krea node grounds the positive and the negative on the source image through the `Krea2EditGroundedEncode` path. The prompt is the positive instruction, the negative is what to avoid. The negative is always encoded; the model patch's `use_nag` decides whether NAG uses it at cfg 1.
 
+#### Seeds and kept prompts
+The **Workflow Presets** node lists the seed of every node feeding it. Edit a seed or its after-generate mode there, or
+use **Fix all** / **Randomize all**; after a run it shows the seeds that run used.
+
+A Prompt Writer keeps its finished prompts until ComfyUI restarts (the last 16). When the writer would be given the
+same request, references, settings and seed again, for example after only a LoRA seed or a performance switch changed,
+it returns the kept prompt without loading the writer model. A new seed writes a new one.
+
+ComfyUI reruns every node behind a changed one, so wire the pipe as model, Format, then the reference nodes (Load,
+Reference Manager, Subject Mask, H3 References, Edit Prepare), and only then LoRA and other nodes with seeds. The
+example workflows are wired this way. Where a rerun does happen, Subject Mask, reference focus and Krea Edit Prepare
+reuse their kept masks and latents without loading SAM3 or the VAE.
+
+#### Pasting references
+Press Ctrl+V with the pointer over a Load node or the Reference Manager (or with that node selected, or with its picture
+picker open). The **Paste** buttons need an https page or localhost; Ctrl+V also works over plain http.
+
 #### Preview only
 Every image and video save node has a **save file / preview only** switch (`save`, or `save_output` on the older Save
 Video). Preview only writes to ComfyUI's temp folder, which is emptied when ComfyUI starts, so nothing reaches the

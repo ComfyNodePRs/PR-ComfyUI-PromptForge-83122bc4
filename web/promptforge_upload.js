@@ -1,5 +1,6 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
+import "./promptforge_paste.js";
 
 // an Upload button for the Load Video / Load Audio nodes: the file goes to the input folder and is chosen in the list
 const FILES = { PROMPTFORGE_LoadVideo: ["video", "video/*"], PROMPTFORGE_LoadAudio: ["audio", "audio/*,video/*"] };
@@ -14,10 +15,7 @@ app.registerExtension({
       onCreated?.apply(this, arguments);
       const node = this;
       const picker = Object.assign(document.createElement("input"), { type: "file", accept });
-      picker.addEventListener("change", async () => {
-        const file = picker.files[0];
-        picker.value = "";
-        if (!file) return;
+      const upload = async (file) => {
         const body = new FormData();
         body.append("image", file);
         body.append("type", "input");
@@ -30,7 +28,14 @@ app.registerExtension({
         combo.value = name;
         combo.callback?.(name);
         node.setDirtyCanvas(true, true);
+      };
+      picker.addEventListener("change", () => {
+        const file = picker.files[0];
+        picker.value = "";
+        if (file) upload(file);
       });
+      // these nodes have no panel of their own: the paste goes to the selected node
+      node.promptforgePaste = { kinds: field === "video" ? ["video"] : ["audio", "video"], take: ([file]) => upload(file) };
       const button = node.addWidget("button", `upload ${field}`, null, () => picker.click());
       button.serialize = false;
     };

@@ -3,10 +3,11 @@ import importlib
 import json
 import math
 import re
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
 
 import gc
+import hashlib
 
 import folder_paths
 from aiohttp import web
@@ -915,6 +916,25 @@ def _system_text(service, preset, context, style_prefix="", sections=None, negat
     return "\n\n".join(parts)
 
 
+# finished prompts by everything the writer model was given. ComfyUI reruns the writer whenever anything upstream changes,
+# a LoRA seed or a performance switch included; the same request with the same seed keeps its prompt without loading the model.
+_WRITTEN = OrderedDict()
+KEPT_PROMPTS = 16
+
+
+def _request_key(*parts):
+    digest = hashlib.sha256()
+    for part in parts:
+        if torch.is_tensor(part):
+            digest.update(f"{tuple(part.shape)} {part.dtype}".encode())
+            digest.update(part.detach().cpu().contiguous().float().numpy().tobytes())
+        else:
+            # loaded objects such as a wired text encoder count by identity
+            digest.update(json.dumps(part, sort_keys=True, default=lambda value: f"{type(value).__name__} {id(value)}").encode())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 class ImagePromptWriter(io.ComfyNode):
     H3 = False
 
@@ -1018,6 +1038,15 @@ class ImagePromptWriter(io.ComfyNode):
             user_text = _advanced.INSTRUCTION + (_advanced.VIDEO_INSTRUCTION if cls.H3 else "") + "\n\n" + user_text
         if cls.H3:
             user_text += "\n\n" + _clip_length_line(float(context.get("duration") or 5))
+        request_key = _request_key(system_base, sound_base, user_text, prompt, writer_model, preset, mode, pipe["family"], context.get("duration"), context.get("references"),
+                                   context.get("descriptions"), int(seed), attempts, temperature, top_p, top_k, repetition_penalty, presence_penalty, reply_tokens, thinking,
+                                   checks, video, *images)
+        if request_key in _WRITTEN:
+            _WRITTEN.move_to_end(request_key)
+            saved = _WRITTEN[request_key]
+            result = evolve(pipe, artifacts={"text": saved["text"], "writer": {**saved["writer"], "context": context, "reused": True}},
+                            invalidate=("positive", "negative"))
+            return io.NodeOutput(result, saved["text"])
         encoder.resident = {}
         try:
             records = []
@@ -1068,10 +1097,12 @@ class ImagePromptWriter(io.ComfyNode):
                 last = index == attempts - 1
                 blemish = all(issue.startswith(("negative wording", "the shaft leaves", "female anatomy written", "a shot starts after", "spoken line missing")) for issue in issues)
                 if (not issues or last and blemish) and (not conflict or last):
-                    result = evolve(pipe, artifacts={"text": text, "writer": {
-                        "status": "valid", "validation": issues, "attempts": records, "max_tokens": reply_tokens, "length_words": length_words,
-                        "context": context, "preset": preset, **({"preset_mismatch": mismatch} if mismatch else {})}},
-                        invalidate=("positive", "negative"))
+                    writer = {"status": "valid", "validation": issues, "attempts": records, "max_tokens": reply_tokens, "length_words": length_words,
+                              "context": context, "preset": preset, **({"preset_mismatch": mismatch} if mismatch else {})}
+                    _WRITTEN[request_key] = {"text": text, "writer": writer}
+                    while len(_WRITTEN) > KEPT_PROMPTS:
+                        _WRITTEN.popitem(last=False)
+                    result = evolve(pipe, artifacts={"text": text, "writer": writer}, invalidate=("positive", "negative"))
                     return io.NodeOutput(result, text)
                 feedback = ("Rewrite affirmatively: drop these words and replace each with what is visible in the scene: "
                             "no, not, never, without, avoid. Failures: " + "; ".join(issues + [conflict] if conflict else issues))

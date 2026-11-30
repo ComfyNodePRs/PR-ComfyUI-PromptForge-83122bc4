@@ -1,4 +1,5 @@
 import { app } from "../../scripts/app.js";
+import { pasteNode, pasteWindow, readClipboard } from "./promptforge_paste.js";
 import { api } from "../../scripts/api.js";
 import { createLibrary, thumb, nsfwShown, setNsfwShown, BLUR } from "./promptforge_library.js";
 import { PREFIX, ensureRole, upstreamNodes, parsePresets, capturePreset, applyPreset } from "./promptforge_v2_presets.js";
@@ -90,9 +91,84 @@ function presetsUI(node) {
     status.textContent = "Imported presets (matching names replaced).";
     file.value = "";
   });
-  root.append(select, bar, file, status);
+  const seeds = seedPanel(node);
+  root.append(seeds.element, element("div", { textContent: "Workflow presets", style: "font-weight:600;opacity:.8" }), select, bar, file, status);
   refresh();
-  return refresh;
+  return () => { refresh(); seeds.refresh(); };
+}
+
+// the seed widget of every node feeding this one, editable here; the after-generate mode is the node's own
+export function seedRows(nodes) {
+  const rows = [];
+  for (const source of [...nodes].reverse()) {
+    for (const entry of source.widgets || []) {
+      if (!/(^|_)seed$/.test(entry.name) || source.inputs?.some((input) => (input.name === entry.name || input.widget?.name === entry.name) && input.link != null)) continue;
+      const mode = entry.linkedWidgets?.find((other) => other.options?.values?.includes?.("randomize"));
+      rows.push({ node: source, widget: entry, mode, label: `${String(source.title || source.type).split(" · ").pop()}${entry.name === "seed" ? "" : ` · ${entry.name}`}` });
+    }
+  }
+  return rows;
+}
+
+function seedPanel(node) {
+  const box = element("div");
+  box.style.cssText = "display:flex;flex-direction:column;gap:3px";
+  const list = element("div");
+  list.style.cssText = "display:flex;flex-direction:column;gap:3px";
+  const used = element("div");
+  used.style.cssText = "white-space:pre-line;opacity:.75;user-select:text";
+  let shown = "", rows = [];
+  const set = (row, name, value) => change(row.node, () => { const target = name === "mode" ? row.mode : row.widget; target.value = value; target.callback?.(value); });
+  const all = (value) => () => { for (const row of rows) if (row.mode) set(row, "mode", value); refresh(); };
+  const head = element("div");
+  head.style.cssText = "display:flex;gap:4px;align-items:center";
+  head.append(element("div", { textContent: "Seeds", style: "font-weight:600;opacity:.8;flex:1" }), button("Fix all", all("fixed")), button("Randomize all", all("randomize")));
+  function refresh() {
+    rows = seedRows(upstreamNodes(node));
+    const shape = rows.map((row) => `${row.node.id}|${row.widget.name}|${row.label}|${!!row.mode}`).join(";");
+    if (shape !== shown) {
+      shown = shape;
+      list.replaceChildren(...rows.map((row) => {
+        const line = element("div");
+        line.style.cssText = "display:flex;gap:4px;align-items:center";
+        const name = element("span", { textContent: row.label, title: row.label });
+        name.style.cssText = "flex:1 1 90px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+        const input = element("input", { type: "text", inputMode: "numeric", ariaLabel: `${row.label} seed` });
+        input.style.cssText = "flex:1 1 110px;min-width:0";
+        input.addEventListener("change", () => {
+          const value = Number(input.value.trim());
+          if (/^\d+$/.test(input.value.trim())) set(row, "seed", Math.min(value, row.widget.options?.max ?? value));
+          input.value = String(row.widget.value);
+        });
+        row.input = input;
+        line.append(name, input);
+        if (row.mode) {
+          const mode = element("select", { ariaLabel: `${row.label} after generate` });
+          for (const value of row.mode.options.values) mode.append(new Option(value, value));
+          mode.addEventListener("change", () => set(row, "mode", mode.value));
+          row.select = mode;
+          line.append(mode);
+        }
+        row.line = line;
+        return line;
+      }));
+      list.promptforgeRows = rows;
+    } else rows.forEach((row, index) => Object.assign(row, { input: list.promptforgeRows[index].input, select: list.promptforgeRows[index].select }));
+    // typing is not overwritten
+    for (const row of rows) {
+      if (row.input && row.input !== globalThis.document?.activeElement) row.input.value = String(row.widget.value);
+      if (row.select) row.select.value = row.mode.value;
+    }
+    const last = node.promptforgeSeeds;
+    used.textContent = last && Object.keys(last).length ? `Last run used:\n${Object.entries(last).map(([stage, seed]) => `${stage}: ${seed}`).join("\n")}` : "";
+  }
+  box.append(head, list, used);
+  // values change after a queue and nodes come and go without telling this one
+  const timer = setInterval(() => { if (node.graph) refresh(); }, 700);
+  const removed = node.onRemoved;
+  node.onRemoved = function () { clearInterval(timer); return removed?.apply(this, arguments); };
+  refresh();
+  return { element: box, refresh };
 }
 
 function promptLibraryUI(node) {
@@ -157,14 +233,8 @@ function imagePickerUI(node) {
   const row = element("div"); row.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;align-items:center";
   const choose = big(button("Choose / browse images…", () => openPicker()));
   const paste = big(button("Paste clipboard image", async () => {
-    try {
-      const items = await navigator.clipboard.read();
-      const item = items.find((entry) => entry.types.some((type) => type.startsWith("image/")));
-      if (!item) throw new Error("Clipboard has no image. Copy an image first.");
-      const type = item.types.find((value) => value.startsWith("image/"));
-      const blob = await item.getType(type);
-      await uploadImage(new File([blob], `clipboard-${Date.now()}.${type.split("/")[1].replace("jpeg", "jpg")}`, { type }));
-    } catch (error) { status.textContent = error.message || "Clipboard read was blocked by the browser; use Ctrl+V while the picker is open."; }
+    try { await uploadImage(await readClipboard(["image"])); }
+    catch (error) { status.textContent = error.message; }
   }));
   const showNsfw = element("input", { type: "checkbox", checked: nsfwShown() });
   const nsfwLabel = element("label", { textContent: "Show NSFW", title: "NSFW images are blurred unless enabled" });
@@ -223,19 +293,21 @@ function imagePickerUI(node) {
     backdrop.append(card);
     const toolbar = element("div"); toolbar.style.cssText = "display:flex;gap:6px;margin-bottom:7px";
     let library;
-    const cleanup = () => { library?.destroy(); document.removeEventListener("paste", onPaste, true); backdrop.remove(); };
+    let unpaste;
+    const cleanup = () => { library?.destroy(); unpaste(); backdrop.remove(); };
     const upload = button("Upload…", () => { const picker = element("input", { type: "file", accept: "image/*" }); picker.onchange = async () => { if (picker.files[0]) try { await uploadImage(picker.files[0]); cleanup(); } catch (error) { status.textContent = error.message; } }; picker.click(); });
     const pasteButton = button("Paste image", () => status.textContent = "Paste the copied image now (Ctrl+V).");
     const close = button("Close", cleanup); toolbar.append(upload, pasteButton, close); card.append(toolbar);
     library = createLibrary(card, { current: filename.value, onPick: (name) => { change(node, () => { filename.value = name; filename.callback?.(name); }); cleanup(); refresh(); } });
-    const onPaste = async (event) => { const file = [...(event.clipboardData?.items || [])].find((item) => item.type.startsWith("image/"))?.getAsFile(); if (!file) return; event.preventDefault(); try { await uploadImage(file); cleanup(); } catch (error) { status.textContent = error.message; } };
-    document.addEventListener("paste", onPaste, true); backdrop.addEventListener("pointerdown", (event) => event.stopPropagation());
+    unpaste = pasteWindow(["image"], async ([file]) => { await uploadImage(file); cleanup(); });
+    backdrop.addEventListener("pointerdown", (event) => event.stopPropagation());
     backdrop.addEventListener("click", (event) => { if (event.target === backdrop) cleanup(); });
     document.body.append(backdrop); backdrop.tabIndex = 0; backdrop.focus();
   }
   const callback = filename.callback;
   filename.callback = function () { const result = callback?.apply(this, arguments); refresh(); return result; };
   image.onclick = openPicker;
+  pasteNode(node, root, ["image"], ([file]) => uploadImage(file));
   refresh();
   return refresh;
 }
@@ -249,23 +321,19 @@ async function uploadInto(node, filename, file) {
   return filename.value;
 }
 
-function pasteInto(node, filename, status) {
+function pasteInto(node, filename, status, root, kinds) {
   const apply = async (file) => {
     try { await uploadInto(node, filename, file); status.textContent = `Pasted ${filename.value}`; }
     catch (error) { status.textContent = error.message; }
   };
   const picker = element("input", { type: "file", accept: "image/*,video/*,audio/*" });
   picker.onchange = () => { if (picker.files[0]) apply(picker.files[0]); };
+  pasteNode(node, root, kinds, ([file]) => apply(file));
   return [
     button("Upload…", () => picker.click()),
     button("Paste", async () => {
-      try {
-        const items = await navigator.clipboard.read();
-        const item = items.find((entry) => entry.types.some((type) => type.startsWith("image/") || type.startsWith("video/") || type.startsWith("audio/")));
-        if (!item) throw new Error("Clipboard has no image, video or audio.");
-        const type = item.types.find((value) => value.startsWith("image/") || value.startsWith("video/") || value.startsWith("audio/"));
-        await apply(new File([await item.getType(type)], `clipboard-${Date.now()}.${type.split("/")[1].replace("jpeg", "jpg")}`, { type }));
-      } catch (error) { status.textContent = error.message || "Clipboard read was blocked; use Ctrl+V."; }
+      try { await apply(await readClipboard(kinds)); }
+      catch (error) { status.textContent = error.message; }
     }),
   ];
 }
@@ -342,7 +410,7 @@ function mediaUI(node, kind) {
   }
   const bar = element("div");
   bar.style.cssText = "flex:none;display:flex;gap:6px;flex-wrap:wrap;align-items:center";
-  bar.append(...[button("Refresh files", reload), ...pasteInto(node, filename, status)].map(big), status);
+  bar.append(...[button("Refresh files", reload), ...pasteInto(node, filename, status, root, kind === "video" ? ["video"] : ["audio", "video"])].map(big), status);
   root.append(...[player, wave, search, list, bar].filter(Boolean));
   show();
   const callback = filename.callback;
@@ -495,6 +563,7 @@ app.registerExtension({
     const executed = nodeType.prototype.onExecuted;
     nodeType.prototype.onExecuted = function (message) {
       const result = executed?.apply(this, arguments);
+      if (message?.seeds?.[0]) { this.promptforgeSeeds = message.seeds[0]; this.promptforgeV2Refresh?.(); }
       const values = [message?.text, message?.report].flat().filter((value) => value != null);
       if (this.promptforgeV2Output) this.promptforgeV2Output.textContent = values.map((value) => typeof value === "string" ? value : JSON.stringify(value, null, 2)).join("\n");
       return result;
